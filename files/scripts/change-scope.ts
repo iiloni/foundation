@@ -77,7 +77,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     // A label event's base SHA can lag behind the merge ref. Record the same
     // first parent we actually diff, so the gate can verify it independently.
-    parent = git('rev-parse', '--verify', 'HEAD^1').trim();
+    parent = git('rev-parse', '--verify', '--quiet', 'HEAD^1').trim();
     singlePush =
       event === 'push' &&
       BEFORE === parent &&
