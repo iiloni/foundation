@@ -1,0 +1,9 @@
+{
+  "comment": "The apps on this host that take shared files, by path relative to this repo's parent.",
+  "apps": [
+    { "slug": "catch", "repo": "iiloni/catch", "javaPackage": "org.iloni.catchnotes" },
+    { "slug": "throw", "repo": "iiloni/throw", "javaPackage": "org.iloni.throwtasks" },
+    { "slug": "bounce", "repo": "iiloni/bounce", "javaPackage": "org.iloni.bounce" },
+    { "slug": "dial", "repo": "iiloni/dial", "javaPackage": "org.iloni.dial" }
+  ]
+}

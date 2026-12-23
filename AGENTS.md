@@ -1,0 +1,27 @@
+# Foundation — agent guide
+
+Read [README.md](README.md) first: it says how sharing works, how to change a shared file and what
+belongs here.
+
+## Rules
+
+- `files/` is code for an app called Acme. Never write a real app's name there, and use `acme`,
+  `Acme`, `ACME`, `org.iloni.acme` and `acme records` only where an app's own should appear.
+- Keep shared files free of per-app branches. If the apps need different behavior, the file is not
+  shared, or the app passes the difference in.
+- A change here reaches every app that takes the file, and those sync PRs merge without another
+  approval. Say in the PR which apps take the changed files (`git grep` their `foundation.json`), what
+  changes for each, and whether anyone will see it. Changes to the interface or to Android need the
+  owner's explicit approval for every app listed.
+- A shared file may import from an app's own files only what every app has. Give such an import a stub
+  under `stubs/` so it typechecks here.
+- `files/scripts/foundation.ts` must run with no dependencies installed.
+- Keep a shared file's tests beside it under `files/` when they need nothing from the app. Tests that
+  read an app's workflows or other scripts stay in the app.
+
+## Working here
+
+- `pnpm check` runs lint, types and tests, and must pass before you finish. No Docker is needed.
+- Work on a branch in a worktree and open a draft PR. Merge only once the owner approves.
+- `node` on the development server is older than `.nvmrc`; the tools must run on both.
+- End commit messages with the `Co-Authored-By` trailer: the apps' rulesets require it on sync commits.
