@@ -137,7 +137,7 @@ test('a fork keeps its copy and its place in the lock through a sync', (t) => {
 });
 
 test('carries an edit upstream past the names, then syncs it back cleanly', (t) => {
-  const { root, upstream, source, write, commit, edit } = fixture(t);
+  const { root, upstream, source, write, commit, read, edit } = fixture(t);
   // Someone else changed another part of the file in the meantime.
   write('guard.ts', guard.replace("'end'", "'done'"));
   commit('second');
@@ -153,11 +153,20 @@ test('carries an edit upstream past the names, then syncs it back cleanly', (t) 
       .replace('wait = 1;', "wait = 2;\nexport const port = 'THROW_PORT';"),
   );
   write('guard.ts', merged.replace('THROW_PORT', 'ACME_PORT'));
-  // The copy here lacks 'done', so taking the merged file still counts as losing its edit.
   commit('third');
-  assert.throws(() => sync(root, source), /discard edits/);
-  assert.deepEqual(sync(root, source, { force: true }), ['guard.ts']);
+  assert.deepEqual(sync(root, source), ['guard.ts']);
+  assert.match(read('guard.ts'), /wait = 2;\nexport const port = 'THROW_PORT';.*'done'/s);
   assert.deepEqual(editedFiles(root, readLock(root)), []);
+});
+
+test('keeps an edit that foundation took only part of', (t) => {
+  const { root, source, write, commit, read, edit } = fixture(t);
+  edit('guard.ts', 'wait = 1', 'wait = 2');
+  edit('guard.ts', "'end'", "'stop'");
+  write('guard.ts', guard.replace('wait = 1', 'wait = 2'));
+  commit('second');
+  assert.throws(() => sync(root, source), /discard edits/);
+  assert.match(read('guard.ts'), /'stop'/);
 });
 
 test('marks a conflicting proposal instead of choosing a side', (t) => {

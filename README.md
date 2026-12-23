@@ -33,7 +33,8 @@ node scripts/foundation.ts propose <checkout> # carry edits made here into a fou
    It merges the edit into `files/`, stops at conflicts, and points out lines that need Acme's name.
 3. Run `pnpm check`, open a PR here that says which apps the change affects, and merge it once
    approved.
-4. Run `sync` in the app. Its own PR can now pass.
+4. Run `sync` in the app. Its own PR can now pass. If review changed your edit, `sync` stops rather
+   than drop your version: compare the two, then pass `--force`.
 5. `tools/rollout.ts` opens the sync PRs in the other apps.
 
 An urgent fix can ship first: list the file under `forks` in the app's `foundation.json` with the

@@ -1,9 +1,37 @@
 {
   "comment": "The apps on this host that take shared files, by path relative to this repo's parent.",
   "apps": [
-    { "slug": "catch", "repo": "iiloni/catch", "javaPackage": "org.iloni.catchnotes" },
-    { "slug": "throw", "repo": "iiloni/throw", "javaPackage": "org.iloni.throwtasks" },
-    { "slug": "bounce", "repo": "iiloni/bounce", "javaPackage": "org.iloni.bounce" },
-    { "slug": "dial", "repo": "iiloni/dial", "javaPackage": "org.iloni.dial" }
+    {
+      "slug": "catch",
+      "name": "Catch",
+      "env": "CATCH",
+      "javaPackage": "org.iloni.catchnotes",
+      "records": "notes",
+      "repo": "iiloni/catch"
+    },
+    {
+      "slug": "throw",
+      "name": "Throw",
+      "env": "THROW",
+      "javaPackage": "org.iloni.throwtasks",
+      "records": "tasks",
+      "repo": "iiloni/throw"
+    },
+    {
+      "slug": "bounce",
+      "name": "Bounce",
+      "env": "BOUNCE",
+      "javaPackage": "org.iloni.bounce",
+      "records": "trackers",
+      "repo": "iiloni/bounce"
+    },
+    {
+      "slug": "dial",
+      "name": "Dial",
+      "env": "DIAL",
+      "javaPackage": "org.iloni.dial",
+      "records": "brews",
+      "repo": "iiloni/dial"
+    }
   ]
 }
