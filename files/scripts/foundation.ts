@@ -121,8 +121,12 @@ export function gitSource(dir: string): Source {
       if (!mode) return null;
       return { text: git('show', `${commit}:files/${path}`), executable: mode === '100755' };
     },
-    log: (from, to, paths) =>
-      git('log', '--format=%h %s', `${from}..${to}`, '--', ...paths.map((path) => `files/${path}`)),
+    log: (from, to, paths) => {
+      // An app that tried out a branch has a commit that main never got.
+      if (spawnSync('git', ['-C', dir, 'cat-file', '-e', `${from}^{commit}`]).status) return '';
+      const files = paths.map((path) => `files/${path}`);
+      return git('log', '--format=%h %s', `${from}..${to}`, '--', ...files);
+    },
   };
 }
 
@@ -274,8 +278,8 @@ function main() {
       const { commit, files } = readLock(root);
       console.log(`Synced to ${commit.slice(0, 7)}. ${changed.length} files changed.`);
       for (const path of changed) console.log(`  ${path}`);
-      if (/^0*$/.test(lock.commit) || lock.commit === commit) return;
-      console.log(source.log(lock.commit, commit, Object.keys(files)).trimEnd());
+      const log = source.log(lock.commit, commit, Object.keys(files)).trimEnd();
+      if (log) console.log(log);
     });
   } else if (command === 'propose' && checkout) {
     const target = resolve(checkout);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -45,7 +45,9 @@ function slotFixture(t: TestContext) {
   function run(tree: string, env: Env, repoName = 'repo') {
     const root = repo(repoName);
     const path = join(root, tree);
-    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '--detach', path]);
+    if (!existsSync(path)) {
+      execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '--detach', path]);
+    }
     const inherited: Env = { ...process.env };
     delete inherited.ACME_TEST_SLOTS;
     delete inherited.DEV_TEST_SLOTS;
@@ -160,6 +162,24 @@ test('admits waiting runs in the order they arrived', async (t) => {
   await first.release();
   await second.waitFor('admitted');
   await second.release();
+});
+
+test('runs one command at a time in a worktree, even with free slots', async (t) => {
+  const fixture = slotFixture(t);
+  if (!fixture) return;
+  const env = { DEV_TEST_SLOTS: '2' };
+  const running = fixture.run('tree', env);
+  await running.waitFor('admitted');
+  const waiting = fixture.run('tree', env);
+  await waiting.waitFor(`Waiting for another run in ${running.path}`);
+  // Waiting on its own worktree holds no slot, so other worktrees still get in.
+  const other = fixture.run('other', env);
+  await other.waitFor('admitted');
+  assert.doesNotMatch(waiting.output(), /admitted/);
+  await running.release();
+  await waiting.waitFor('admitted');
+  await waiting.release();
+  await other.release();
 });
 
 test('ACME_TEST_SLOTS takes precedence over DEV_TEST_SLOTS', async (t) => {
