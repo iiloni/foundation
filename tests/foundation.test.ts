@@ -190,6 +190,18 @@ test('rejects a hash changed by hand and a commit that is not on main', (t) => {
   assert.match(lockProblems(readLock(root), source).join(), /is not on foundation's main branch/);
 });
 
+test('lists what a sync brought, or nothing when the last commit is unknown', (t) => {
+  const { source, first, write, commit } = fixture(t);
+  write('run.sh', 'echo changed\n', 0o755);
+  write('other.ts', '\n');
+  const second = commit('second');
+  assert.match(source.log(first, second, ['run.sh']), /^\w+ second\n$/);
+  assert.equal(source.log(first, second, ['guard.ts']), '');
+  for (const unknown of ['0', '1'.repeat(40)]) {
+    assert.equal(source.log(unknown, second, ['run.sh']), '');
+  }
+});
+
 test('a file foundation dropped stops the sync until the app lets go of it', (t) => {
   const { root, upstream, source, commit, read } = fixture(t);
   rmSync(join(upstream, 'files/run.sh'));
