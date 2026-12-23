@@ -24,7 +24,8 @@ belongs here.
 - `pnpm check` runs lint, types and tests, and must pass before you finish. No Docker is needed.
 - Files under `files/apps/web/src` are typechecked by `tsconfig.web.json` and tested with vitest and
   jsdom, as in the apps. The Java under `files/apps/web/android` is not compiled here: run the
-  Android unit tests in an app that takes it.
+  Android unit tests in an app that takes it. The CSS is linted but not built here: compare the built
+  CSS of each app that takes it, before and after.
 - Work on a branch in a worktree and open a draft PR. Merge only once the owner approves.
 - `node` on the development server is older than `.nvmrc`; the tools must run on both.
 - End commit messages with the `Co-Authored-By` trailer: the apps' rulesets require it on sync commits.

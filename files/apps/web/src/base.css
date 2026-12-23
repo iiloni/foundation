@@ -1,0 +1,68 @@
+/*
+ * Defaults every app starts from, shared through foundation. Colors, type, glass and motion are
+ * each app's own. Import this from styles.css right after Tailwind, so the app's rules win.
+ *
+ * The app's theme must define the variable `--background` and the Tailwind tokens this applies:
+ * the colors `background`, `foreground`, `border` and `ring`, and the font `sans`.
+ */
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+    overscroll-behavior-y: none;
+  }
+  button:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+}
+
+/* The app's tokens use light-dark(), so a chosen theme only has to set the color scheme. */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* Android uses touch scrolling, including inside editors, sheets and menus. */
+:root[data-platform="android"],
+:root[data-platform="android"] * {
+  scrollbar-width: none;
+}
+:root[data-platform="android"]::-webkit-scrollbar,
+:root[data-platform="android"] *::-webkit-scrollbar {
+  display: none;
+}
+:root[data-platform="android"] [data-slot="scroll-area-scrollbar"] {
+  display: none;
+}
+
+/*
+ * Sonner gives every toast its column's full width (the whole screen on phones). Size each
+ * to its text and center it; the extra attribute outranks Sonner's own injected rules.
+ */
+[data-sonner-toaster][data-y-position] [data-sonner-toast] {
+  left: 0;
+  right: 0;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+}
+/* Phones pin the column between side offsets; its full width would overhang the right one. */
+@media (max-width: 600px) {
+  [data-sonner-toaster][data-y-position] {
+    width: auto;
+  }
+}
+
+/* What shows behind the two pages while a page transition moves or fades them. */
+::view-transition {
+  background: var(--background);
+}
