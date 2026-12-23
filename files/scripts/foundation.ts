@@ -81,6 +81,26 @@ export function editedFiles(root: string, lock: Lock) {
   });
 }
 
+/** Applies the change from `base` to `theirs` on top of `ours`, marking any conflicts. */
+function merge(ours: string, base: string, theirs: string, app: App) {
+  const dir = mkdtempSync(join(tmpdir(), 'foundation-merge-'));
+  try {
+    const paths = Object.entries({ ours, base, theirs }).map(([name, text]) => {
+      writeFileSync(join(dir, name), text);
+      return join(dir, name);
+    });
+    const labels = ['-L', 'foundation', '-L', 'synced', '-L', app.slug];
+    const result = spawnSync('git', ['merge-file', '-p', ...labels, ...paths], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (result.status === null || result.status > 127) throw new Error(result.stderr);
+    return { text: result.stdout, conflicts: result.status };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export type Source = {
   commit: (ref: string) => string;
   onMain: (commit: string) => boolean;
@@ -148,7 +168,10 @@ export function sync(root: string, source: Source, options: SyncOptions = {}) {
       return { path, text, target, current, executable: file.executable };
     });
   const lost = files.filter(({ path, text, current }) => {
-    return edited.has(path) && current !== null && current !== text;
+    if (!edited.has(path) || current === null || current === text) return false;
+    // Once foundation has taken an edit in, merging it again changes nothing.
+    const synced = source.read(lock.commit, path);
+    return !synced || merge(text, renderFile(path, synced.text, app), current, app).text !== text;
   });
   if (lost.length && !options.force) {
     throw new Error(
@@ -178,34 +201,24 @@ export function sync(root: string, source: Source, options: SyncOptions = {}) {
 export function propose(root: string, source: Source, checkout: string) {
   const lock = readLock(root);
   const { app } = lock;
-  const scratch = mkdtempSync(join(tmpdir(), 'foundation-propose-'));
-  try {
-    return editedFiles(root, lock).map((path) => {
-      const copy = join(root, render(path, app));
-      const target = join(checkout, 'files', path);
-      const synced = source.read(lock.commit, path);
-      if (!existsSync(copy)) throw new Error(`${render(path, app)} was deleted here.`);
-      if (!synced || !existsSync(target)) throw new Error(`foundation no longer has ${path}.`);
-      const base = join(scratch, 'base');
-      writeFileSync(base, renderFile(path, synced.text, app));
-      const before = readFileSync(target, 'utf8');
-      const labels = ['-L', 'foundation', '-L', 'synced', '-L', app.slug];
-      const merge = spawnSync('git', ['merge-file', '-p', ...labels, target, base, copy], {
-        encoding: 'utf8',
-      });
-      if (merge.status === null || merge.status > 127) throw new Error(merge.stderr);
-      writeFileSync(target, merge.stdout);
-      // A new line naming this app needs Acme's name instead, which only a reader can tell
-      // from a keyword. The unambiguous forms are worth pointing out.
-      const known = new Set(before.split('\n'));
-      const { env, name, slug } = app;
-      const own = new RegExp(`\\b${env}_|\\b${name}\\b|@${slug}/|iiloni/${slug}\\b|\\b${slug}-`);
-      const named = merge.stdout.split('\n').filter((line) => !known.has(line) && own.test(line));
-      return { path, conflicts: merge.status, named };
-    });
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  return editedFiles(root, lock).map((path) => {
+    const copy = join(root, render(path, app));
+    const target = join(checkout, 'files', path);
+    const synced = source.read(lock.commit, path);
+    if (!existsSync(copy)) throw new Error(`${render(path, app)} was deleted here.`);
+    if (!synced || !existsSync(target)) throw new Error(`foundation no longer has ${path}.`);
+    const before = readFileSync(target, 'utf8');
+    const base = renderFile(path, synced.text, app);
+    const merged = merge(before, base, readFileSync(copy, 'utf8'), app);
+    writeFileSync(target, merged.text);
+    // A new line naming this app needs Acme's name instead, which only a reader can tell
+    // from a keyword. The unambiguous forms are worth pointing out.
+    const known = new Set(before.split('\n'));
+    const { env, name, slug } = app;
+    const own = new RegExp(`\\b${env}_|\\b${name}\\b|@${slug}/|iiloni/${slug}\\b|\\b${slug}-`);
+    const named = merged.text.split('\n').filter((line) => !known.has(line) && own.test(line));
+    return { path, conflicts: merged.conflicts, named };
+  });
 }
 
 /** Runs `use` with a fresh clone, or with a local checkout's committed files for `from`. */

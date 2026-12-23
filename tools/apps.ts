@@ -1,8 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { App } from '../files/scripts/foundation.ts';
 
-export type AppEntry = { slug: string; repo: string; javaPackage: string };
+export type AppEntry = App & { repo: string };
 
 const foundation = resolve(import.meta.dirname, '..');
 

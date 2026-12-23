@@ -3,13 +3,20 @@ import { test } from 'node:test';
 import { diffLines, neutral } from '../tools/port-check.ts';
 import { unexpectedPaths } from '../tools/rollout.ts';
 
-const app = { slug: 'throw', repo: 'iiloni/throw', javaPackage: 'org.iloni.throwtasks' };
+const app = {
+  slug: 'throw',
+  name: 'Throw',
+  env: 'THROW',
+  javaPackage: 'org.iloni.throwtasks',
+  records: 'tasks',
+  repo: 'iiloni/throw',
+};
 
 test('a sync PR may hold only shared files and the lock', () => {
   const lock = {
     source: 'iiloni/foundation',
     commit: 'abc',
-    app: { ...app, name: 'Throw', env: 'THROW', records: 'tasks' },
+    app,
     files: { 'scripts/turn-queue.sh': 'x', 'android/org/iloni/acme/Repaint.java': 'x' },
     forks: {},
   };
