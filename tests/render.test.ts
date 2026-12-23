@@ -31,7 +31,10 @@ for (const app of apps) {
       writeFileSync(target, path === 'scripts/foundation.ts' ? text : render(text, app));
     }
     const biome = join(root, 'node_modules/.bin/biome');
-    const result = spawnSync(biome, ['check', 'scripts', 'e2e'], { cwd: dir, encoding: 'utf8' });
+    const result = spawnSync(biome, ['check', 'scripts', 'e2e', 'apps'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
     assert.equal(result.status, 0, result.stdout + result.stderr);
   });
 }

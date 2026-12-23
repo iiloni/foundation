@@ -11,8 +11,9 @@ edited without going through here.
 ## How it works
 
 - `files/` holds the shared files, laid out as they are in an app. They are real code for an app
-  called Acme, so they lint, typecheck and run here as they are. Syncing puts in each app's name,
-  environment prefix, Java package and word for its records.
+  called Acme, so they lint, typecheck and run here as they are. Java is the exception: there is no
+  Android project here, so each app's own build compiles and tests it. Syncing puts in each app's
+  name, environment prefix, Java package and word for its records.
 - `files/scripts/foundation.ts` is the tool, and is itself one of the shared files.
 - An app takes only the files listed in its `foundation.json`, and stays on its commit until it
   syncs.
