@@ -19,6 +19,14 @@ type Load = { dropped?: 'document' | 'asset' };
 const SETTLE_MS = 10_000;
 const POLL_MS = 100;
 
+// Starting or stopping a stack changes the network again and again for several seconds, so
+// attempts are limited by time: a count can run out within one burst. The longest burst seen on
+// a busy host took 17 s.
+const GIVE_UP_MS = 20_000;
+const RETRY_PAUSE_MS = 500;
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // Set on each document's window: whether anything has been pressed, typed, pointed at or
 // scrolled there. navigator.userActivation cannot say, since Playwright's evaluate counts as a
 // gesture.
@@ -61,9 +69,16 @@ function recoverLoads(page: Page) {
   const importers = new Map<string, string | undefined>();
 
   // Chromium can commit its error page *after* goto rejects, interrupting an
-  // immediate retry. Wait for it before issuing another navigation.
-  const errorPage = (timeout?: number) =>
-    page.waitForURL('chrome-error://chromewebdata/', { timeout });
+  // immediate retry. Wait for it before issuing another navigation. Counted, since the
+  // page may still be on the error page of the attempt before.
+  let errorPages = 0;
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame() && frame.url().startsWith('chrome-error://')) errorPages++;
+  });
+  const errorPageAfter = async (seen: number) => {
+    const deadline = Date.now() + SETTLE_MS;
+    while (errorPages === seen && !page.isClosed() && Date.now() < deadline) await pause(POLL_MS);
+  };
 
   // The browser's error page, a blank page, or the app's own error screen for a lost module.
   // That screen stands alone in #root, where a running app also has its toasts, and shows
@@ -138,54 +153,78 @@ function recoverLoads(page: Page) {
     if (cause.isNavigationRequest() && cause.method() !== 'GET') return;
     const started = testLoads;
     const overtaken = () => page.isClosed() || testLoads !== started;
+    const giveUp = Date.now() + GIVE_UP_MS;
+    // The error page of the load that was lost may be here already.
+    let seen = page.url().startsWith('chrome-error://') ? -1 : errorPages;
     let settle = cause.isNavigationRequest();
-    for (let attempt = 1; attempt <= 3 && !overtaken(); attempt++) {
-      if (settle) await errorPage(SETTLE_MS).catch(() => {});
+    while (!overtaken() && Date.now() < giveUp) {
+      if (settle) await errorPageAfter(seen);
       // A lost module strands the page only once the app has drawn its error screen. Its router
       // may first reload by itself, and draw it when that load loses the module too.
       const deadline = Date.now() + SETTLE_MS;
       while (!overtaken() && !(await stranded())) {
         if (Date.now() > deadline) return;
-        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        await pause(POLL_MS);
       }
       if (overtaken()) return;
       // This reload also answers the drops so far.
       if (recovering) recovering.again = undefined;
       const load: Load = {};
       loads.add(load);
+      seen = errorPages;
       try {
         await reload();
         if (!load.dropped) return;
         settle = false;
       } catch {
         // Dropped again, aborted by the error page or replaced by the test's own load.
-        settle = true;
+        settle = load.dropped === 'document';
       } finally {
         loads.delete(load);
       }
+      await pause(RETRY_PAUSE_MS);
     }
   }
 
   async function load(navigate: () => Promise<Response | null>) {
     testLoads++;
-    for (let attempt = 1; ; attempt++) {
-      const state: Load = {};
-      loads.add(state);
-      try {
-        let response: Response | null;
+    // Under way until it returns, pauses included, so no recovery reloads over it.
+    const state: Load = {};
+    // Set by the listener above, which TypeScript cannot see.
+    const dropped = () => state.dropped;
+    loads.add(state);
+    let giveUp: number | undefined;
+    // Outlasting a burst takes none of the test's own time: its limit moves by what that took.
+    let extend = (_ms: number) => {};
+    try {
+      for (let attempt = 1; ; attempt++) {
+        state.dropped = undefined;
+        const seen = errorPages;
+        let failure: unknown;
         try {
-          response = await navigate();
+          const response = await navigate();
+          if (!dropped()) return response;
         } catch (error) {
-          if (state.dropped !== 'document' || attempt === 3) throw error;
-          await errorPage();
-          continue;
+          if (dropped() !== 'document') throw error;
+          failure = error;
         }
-        if (!state.dropped) return response;
-        if (attempt === 3)
-          throw new Error('App load dropped three times by net::ERR_NETWORK_CHANGED');
-      } finally {
-        loads.delete(state);
+        if (giveUp === undefined) {
+          giveUp = Date.now() + GIVE_UP_MS;
+          // Kept, since the test can end before this load does.
+          const info = base.info();
+          extend = (ms) => info.setTimeout(info.timeout + ms);
+          extend(GIVE_UP_MS);
+        } else if (Date.now() > giveUp)
+          throw new Error(
+            `App load still dropped by net::ERR_NETWORK_CHANGED after ${GIVE_UP_MS / 1000} s (${attempt} attempts)`,
+            { cause: failure },
+          );
+        if (failure) await errorPageAfter(seen);
+        await pause(RETRY_PAUSE_MS);
       }
+    } finally {
+      loads.delete(state);
+      if (giveUp !== undefined) extend(-Math.max(0, giveUp - Date.now()));
     }
   }
 
