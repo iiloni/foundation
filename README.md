@@ -36,7 +36,9 @@ node scripts/foundation.ts propose <checkout> # carry edits made here into a fou
    approved.
 4. Run `sync` in the app. Its own PR can now pass. If review changed your edit, `sync` stops rather
    than drop your version: compare the two, then pass `--force`.
-5. `tools/rollout.ts` opens the sync PRs in the other apps.
+5. `tools/rollout.ts` opens the sync PRs in the other apps that already take the file. A file that is
+   new here reaches an app only through a PR there that adds it with `sync --add`, which needs the
+   owner's approval.
 
 An urgent fix can ship first: list the file under `forks` in the app's `foundation.json` with the
 reason, then propose it and remove the fork afterwards. An app that needs a lasting difference keeps

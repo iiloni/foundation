@@ -4,6 +4,8 @@ Heavy runs (`check`, `test`, `build`, `e2e`) from every repo on a host take turn
 Throw, Bounce and Dial share `files/scripts/turn-queue.sh`. Fetch shares no code with them and has its
 own implementation, so what follows is a contract: change it only in every repo at once.
 
+- **Not queued:** `dev.sh android`, in every repo. Whoever runs it is waiting to try the app, so it must
+  never wait for a slot. It may wait for a build in progress in its own checkout, as Fetch's does.
 - **Directory:** `$DEV_TURN_DIR`, by default `dev-turn-slots-<uid>` under `$XDG_RUNTIME_DIR`, else
   `$TMPDIR`, else `/tmp`. Mode 700 and owned by the user, which every run verifies.
 - **Files:** `queue.lock` is the gate, and `slot-1.lock` to `slot-N.lock` are the slots, all held with
