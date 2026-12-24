@@ -17,11 +17,33 @@ type Load = { dropped?: 'document' | 'asset' };
 // Long enough for Chromium to commit its error page on a busy host, short enough that a
 // recovery waiting on one that never comes still beats the test's own wait.
 const SETTLE_MS = 10_000;
+const POLL_MS = 100;
+
+// Set on each document's window: whether anything has been pressed, typed, pointed at or
+// scrolled there. navigator.userActivation cannot say, since Playwright's evaluate counts as a
+// gesture.
+const TOUCHED = '__e2eTouched';
+
+function watchInput(key: string) {
+  const flags = window as unknown as Record<string, boolean>;
+  flags[key] = false;
+  const touched = (event: Event) => {
+    // Chromium sends a new page a move of its own, at the corner where the mouse starts.
+    if (event instanceof PointerEvent && event.type === 'pointermove')
+      if (!event.clientX && !event.clientY) return;
+    flags[key] = true;
+  };
+  for (const type of ['pointerdown', 'pointermove', 'touchstart', 'wheel', 'keydown', 'input'])
+    window.addEventListener(type, touched, { capture: true, passive: true });
+}
 
 /**
  * Docker adding or removing another stack's network changes the host's addresses.
  * Chromium drops in-flight requests together. A lost document rejects goto, but a
  * lost module lets it resolve with a blank page: even the error UI needs those imports.
+ * Once the app has started, losing a lazy module leaves its error screen instead. That is
+ * restarted too, unless the test has already acted in the page: a reload would undo what it
+ * did and fail it somewhere less clear than on the error screen.
  */
 function recoverLoads(page: Page) {
   // Each load under way, the test's and a recovery's, has its own state, so neither
@@ -32,17 +54,47 @@ function recoverLoads(page: Page) {
   // One recovery at a time, so one never reloads over another. A drop outside any load
   // while it runs queues one more after it.
   let recovering: { again?: Request } | undefined;
+  // The modules of the page's current document that a network change dropped, with those that
+  // import them: an import that fails names the module it asked for, not the dropped one. A
+  // module's referrer is the module that first imported it.
+  const lost = new Set<string>();
+  const importers = new Map<string, string | undefined>();
 
   // Chromium can commit its error page *after* goto rejects, interrupting an
   // immediate retry. Wait for it before issuing another navigation.
   const errorPage = (timeout?: number) =>
     page.waitForURL('chrome-error://chromewebdata/', { timeout });
 
-  const stranded = async () =>
-    page.url().startsWith('chrome-error://') ||
-    page
-      .evaluate(() => navigator.onLine && !!document.querySelector('#root:empty'))
-      .catch(() => false);
+  // The browser's error page, a blank page, or the app's own error screen for a lost module.
+  // That screen stands alone in #root, where a running app also has its toasts, and shows
+  // Chromium's message. A module that failed for another reason is not a lost one.
+  const stranded = async () => {
+    if (page.url().startsWith('chrome-error://')) return true;
+    if (!lost.size) return false;
+    const root = await page
+      .evaluate((key) => {
+        const root = document.querySelector<HTMLElement>('#root');
+        if (!root || !navigator.onLine) return;
+        const untouched = (window as unknown as Record<string, unknown>)[key] === false;
+        return {
+          blank: root.matches(':empty'),
+          error: untouched && root.childElementCount === 1 ? root.innerText : '',
+        };
+      }, TOUCHED)
+      .catch(() => undefined);
+    if (!root) return false;
+    const failed = root.error.match(/Failed to fetch dynamically imported module: (\S+)/)?.[1];
+    return root.blank || (!!failed && lost.has(failed));
+  };
+
+  page.on('request', (request) => {
+    if (request.frame() !== page.mainFrame()) return;
+    if (request.isNavigationRequest()) {
+      lost.clear();
+      importers.clear();
+    } else if (request.resourceType() === 'script')
+      importers.set(request.url(), request.headers().referer);
+  });
 
   page.on('requestfailed', (request) => {
     if (
@@ -52,6 +104,10 @@ function recoverLoads(page: Page) {
     )
       return;
 
+    for (let url: string | undefined = request.url(); url && !lost.has(url); ) {
+      lost.add(url);
+      url = importers.get(url);
+    }
     if (loads.size) {
       for (const load of loads)
         if (request.isNavigationRequest()) load.dropped = 'document';
@@ -85,7 +141,16 @@ function recoverLoads(page: Page) {
     let settle = cause.isNavigationRequest();
     for (let attempt = 1; attempt <= 3 && !overtaken(); attempt++) {
       if (settle) await errorPage(SETTLE_MS).catch(() => {});
-      if (overtaken() || !(await stranded()) || overtaken()) return;
+      // A lost module strands the page only once the app has drawn its error screen. Its router
+      // may first reload by itself, and draw it when that load loses the module too.
+      const deadline = Date.now() + SETTLE_MS;
+      while (!overtaken() && !(await stranded())) {
+        if (Date.now() > deadline) return;
+        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      }
+      if (overtaken()) return;
+      // This reload also answers the drops so far.
+      if (recovering) recovering.again = undefined;
       const load: Load = {};
       loads.add(load);
       try {
@@ -133,7 +198,11 @@ function recoverLoads(page: Page) {
 // Include the extra tabs and separate devices tests create with browser.newContext().
 export const test = base.extend({
   browser: async ({ browser }, use) => {
-    const watch = (context: BrowserContext) => context.on('page', recoverLoads);
+    const watch = (context: BrowserContext) => {
+      context.on('page', recoverLoads);
+      // Without it a page counts as touched. It fails only if the context is already closing.
+      context.addInitScript(watchInput, TOUCHED).catch(() => {});
+    };
     if (browser.browserType().name() === 'chromium') browser.on('context', watch);
     await use(browser);
     browser.off('context', watch);
