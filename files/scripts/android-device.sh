@@ -137,6 +137,24 @@ android_select_device() {
     export ANDROID_SERIAL=$target
 }
 
+# Prints what `cap run android --target` calls the chosen device. It knows a running emulator
+# only by the name of its virtual device, not by its serial.
+android_cap_target() {
+    local name
+    if [[ $ANDROID_SERIAL != emulator-* ]]; then
+        printf '%s\n' "$ANDROID_SERIAL"
+        return 0
+    fi
+    name=$(adb emu avd name) || return
+    name=${name%%$'\n'*}
+    name=${name%$'\r'}
+    if [[ -z $name ]]; then
+        echo "Could not read the name of the virtual device on $ANDROID_SERIAL." >&2
+        return 1
+    fi
+    printf '%s\n' "$name"
+}
+
 # Lets the app on the device reach this port of the host as its own localhost.
 android_forward_port() {
     adb reverse "tcp:$1" "tcp:$1" >/dev/null || return
@@ -146,11 +164,19 @@ android_forward_port() {
 # Installs an APK over the app that is there, keeping its data. `cap run` sends the whole APK
 # each time, and uninstalls an app it cannot replace, along with its unsynced changes.
 android_install() {
-    local apk=$1 output status=0
-    # Fast deploy sends only what differs from the APK on the device.
-    output=$(adb install -r -t --fastdeploy "$apk" 2>&1) || status=$?
+    local apk=$1 fast=--fastdeploy help output status=0
+    # Fast deploy sends only what differs from the APK on the device. platform-tools 37.0.3
+    # takes it only under a new name, and says a later version will drop it.
+    help=$(adb help 2>&1) || true
+    [[ $help != *--deprecated-fastdeploy* ]] || fast=--deprecated-fastdeploy
+    output=$(adb install -r -t "$fast" "$apk" 2>&1) || status=$?
     printf '%s\n' "$output"
-    ((status != 0)) || return 0
+    if ((status == 0)); then
+        # platform-tools 37.0.1 cannot read any device's Android version, so it never does.
+        [[ $output != *"Fast Deploy is only compatible"* ]] ||
+            echo "This version of adb sent the whole app. Update platform-tools to send only what changed."
+        return 0
+    fi
     # The package manager refused the APK itself (another signing key, no space, ...), so
     # sending all of it would end the same way.
     if [[ $output == *INSTALL_FAILED_* || $output == *INSTALL_PARSE_FAILED_* ]]; then

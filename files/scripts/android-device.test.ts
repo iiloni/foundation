@@ -10,12 +10,15 @@ const library = join(import.meta.dirname, 'android-device.sh');
 
 // Logs each call with the device it goes to, and never reaches a real one.
 const fakeAdb = `#!/usr/bin/env bash
-echo "\${ANDROID_SERIAL:-none} $*" >>"$FAKE_ADB/log"
+[[ $1 == help ]] || echo "\${ANDROID_SERIAL:-none} $*" >>"$FAKE_ADB/log"
 case "$1 $2" in
   "devices -l") cat "$FAKE_ADB/devices" ;;
+  "help ") cat "$FAKE_ADB/help" 2>/dev/null || echo "--fastdeploy: use fast deploy" ;;
+  "emu avd") [[ ! -e "$FAKE_ADB/nameless" ]] || exit 0; printf 'pixel_api36\\r\\nOK\\r\\n' ;;
   "install -r")
-    [[ $* == *--fastdeploy* ]] && kind=fast || kind=full
+    [[ $* == *fastdeploy* ]] && kind=fast || kind=full
     [[ ! -e "$FAKE_ADB/$kind" ]] || { cat "$FAKE_ADB/$kind" >&2; exit 1; }
+    cat "$FAKE_ADB/note" 2>/dev/null
     echo Success
     ;;
   "shell am") cat "$FAKE_ADB/launch" 2>/dev/null || echo Starting ;;
@@ -259,6 +262,21 @@ test('installs with fast deploy alone when that works', (t) => {
   assert.deepEqual(result.calls, [FAST]);
 });
 
+test('uses the name that newer versions of adb have for fast deploy', (t) => {
+  const result = install(t, { help: '--deprecated-fastdeploy: use fast deploy (temporary)\n' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.calls, ['PHONE1 install -r -t --deprecated-fastdeploy app.apk']);
+});
+
+test('says so when adb ignored fast deploy', (t) => {
+  const note =
+    'Fast Deploy is only compatible with devices of API version 24 or higher, ignoring.\n';
+  const result = install(t, { note });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Success\nThis version of adb sent the whole app\. Update/);
+  assert.deepEqual(result.calls, [FAST]);
+});
+
 test('sends the whole app when fast deploy fails', (t) => {
   const result = install(t, { fast: 'Fast deploy is not supported\n' });
   assert.equal(result.status, 0, result.stderr);
@@ -282,6 +300,19 @@ for (const reason of ['INSTALL_FAILED_UPDATE_INCOMPATIBLE', 'INSTALL_PARSE_FAILE
     assert.deepEqual(result.calls, [FAST]);
   });
 }
+
+test('gives cap run the name of an emulator, and the serial of any other device', (t) => {
+  const adb = fixture(t);
+  const target = (serial: string) =>
+    adb.run('target=$(android_cap_target)\necho "$target"', { serial });
+  assert.equal(target('192.0.2.10:5555').stdout, '192.0.2.10:5555\n');
+  assert.deepEqual(adb.log(), []);
+  assert.equal(target('emulator-5554').stdout, 'pixel_api36\n');
+  adb.write('nameless', '');
+  const nameless = target('emulator-5554');
+  assert.equal(nameless.status, 1);
+  assert.match(nameless.stderr, /Could not read the name of the virtual device on emulator-5554/);
+});
 
 test('forwards a port and opens the dev app on the chosen device', (t) => {
   const adb = fixture(t);
