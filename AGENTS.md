@@ -23,7 +23,9 @@ belongs here.
 
 - `pnpm check` runs lint, types and tests, and must pass before you finish. No Docker is needed.
 - Files under `files/apps/web/src` are typechecked by `tsconfig.web.json` and tested with vitest and
-  jsdom, as in the apps. The Java under `files/apps/web/android` is not compiled here: run the
+  jsdom, as in the apps. Those under `files/apps/server/src` use `tsconfig.server.json` and vitest
+  without a DOM. Their tests that need Postgres skip themselves here, so run those in an app: they
+  read `ACME_TEST_POSTGRES`. The Java under `files/apps/web/android` is not compiled here: run the
   Android unit tests in an app that takes it. The CSS is linted but not built here: compare the built
   CSS of each app that takes it, before and after.
 - Work on a branch in a worktree and open a draft PR. Merge only once the owner approves. The one
