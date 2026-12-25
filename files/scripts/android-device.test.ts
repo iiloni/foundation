@@ -14,7 +14,7 @@ const fakeAdb = `#!/usr/bin/env bash
 case "$1 $2" in
   "devices -l") cat "$FAKE_ADB/devices" ;;
   "help ") cat "$FAKE_ADB/help" 2>/dev/null || echo "--fastdeploy: use fast deploy" ;;
-  "emu avd") [[ ! -e "$FAKE_ADB/nameless" ]] || exit 0; printf 'pixel_api36\\r\\nOK\\r\\n' ;;
+  "emu avd") [[ ! -e "$FAKE_ADB/console" ]] || { cat "$FAKE_ADB/console"; exit 0; }; printf 'pixel_api36\\r\\nOK\\r\\n' ;;
   "install -r")
     [[ $* == *fastdeploy* ]] && kind=fast || kind=full
     [[ ! -e "$FAKE_ADB/$kind" ]] || { cat "$FAKE_ADB/$kind" >&2; exit 1; }
@@ -75,7 +75,7 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
       existsSync(join(dir, 'log')) ? readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') : [],
     select: (options?: Options) => run(select, options),
     /** Runs on a terminal of its own, typing one of `keys` each time it asks. */
-    selectOnTerminal: async (t: TestContext, keys = '') => {
+    selectOnTerminal: async (t: TestContext, keys: Iterable<string> = '') => {
       write('dev.sh', script(select));
       const command = onTerminal(['bash', join(dir, 'dev.sh'), '']);
       if (!command) {
@@ -161,6 +161,36 @@ for (const target of ['missing', '*', '@', 'Slab.One', '2.10', 'emulator-5558'])
   });
 }
 
+test('a whole address does not match a longer one', (t) => {
+  const { select } = fixture(t, [NETWORK]);
+  assert.equal(select({ target: '192.0.2.1' }).status, 1);
+  assert.match(select({ target: '192.0.2.10' }).stdout, /^selected=192\.0\.2\.10:5555$/m);
+});
+
+test('a target that an unauthorized device matches too is ambiguous, unlike an offline one', (t) => {
+  const locked = fixture(t, [PHONE, 'PHONE2 unauthorized transport_id:7']);
+  const result = locked.select({ target: 'phone' });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /^phone matches several devices.*\n {2}PHONE1 .*\n {2}PHONE2: unauth/,
+  );
+  assert.match(locked.select({ target: 'PHONE1' }).stdout, /^selected=PHONE1$/m);
+
+  const stale = fixture(t, [PHONE, 'PHONE2 offline transport_id:7']);
+  assert.match(stale.select({ target: 'phone' }).stdout, /^selected=PHONE1$/m);
+});
+
+test('takes a serial with a space in it, and a name typed with one', (t) => {
+  const serial = 'adb-ONE (2)._adb-tls-connect._tcp';
+  const { select } = fixture(t, [PHONE.replace('PHONE1', serial), TABLET]);
+  for (const target of [serial, 'slab one']) {
+    assert.ok(select({ target }).stdout.endsWith(`selected=${serial}\n`));
+  }
+  const offline = fixture(t, [`${serial} offline transport_id:7`]).select({ target: 'adb-ONE' });
+  assert.ok(offline.stderr.includes(`  ${serial}: offline`));
+});
+
 test('no device is an error that says how to connect one', (t) => {
   for (const options of [{}, { target: 'PHONE1' }]) {
     const result = fixture(t, []).select(options);
@@ -211,6 +241,25 @@ test('on a terminal, asks which of several, physical devices first, until the an
   assert.match(result.output, /1\) PHONE1 .*\n {2}2\) TABLET1 .*\n {2}3\) emulator-5554 /);
   assert.match(result.output, /Pick a number from 1 to 4/);
   assert.match(result.output, /^selected=TABLET1$/m);
+});
+
+test('on a terminal, asks before using an emulator on the network, whatever its image', async (t) => {
+  for (const names of [
+    'product:sdk_gtablet_x86_64 model:Tablet device:emu64x',
+    'product:sdk_gwear_x86_64 model:Watch device:generic_x86_64',
+  ]) {
+    const devices = [`192.0.2.20:5555 device ${names} transport_id:8`];
+    const result = await fixture(t, devices).selectOnTerminal(t, '1');
+    if (!result) return;
+    assert.match(result.output, /Pick a device:/);
+  }
+});
+
+test('on a terminal, a key that sends a digit in a sequence picks nothing', async (t) => {
+  const result = await fixture(t, [PHONE, TABLET, NETWORK]).selectOnTerminal(t, ['\x1b[3~', '1']);
+  if (!result) return;
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /^selected=PHONE1$/m);
 });
 
 test('on a terminal, Ctrl+D picks nothing', async (t) => {
@@ -308,10 +357,12 @@ test('gives cap run the name of an emulator, and the serial of any other device'
   assert.equal(target('192.0.2.10:5555').stdout, '192.0.2.10:5555\n');
   assert.deepEqual(adb.log(), []);
   assert.equal(target('emulator-5554').stdout, 'pixel_api36\n');
-  adb.write('nameless', '');
-  const nameless = target('emulator-5554');
-  assert.equal(nameless.status, 1);
-  assert.match(nameless.stderr, /Could not read the name of the virtual device on emulator-5554/);
+  for (const reply of ['', 'KO: unknown command\r\n']) {
+    adb.write('console', reply);
+    const nameless = target('emulator-5554');
+    assert.equal(nameless.status, 1);
+    assert.match(nameless.stderr, /Could not read the name of the virtual device on emulator-5554/);
+  }
 });
 
 test('forwards a port and opens the dev app on the chosen device', (t) => {

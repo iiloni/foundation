@@ -41,6 +41,10 @@ android_pick_device() {
             return 1
         fi
         (($# > 9)) || echo >&2
+        # A key such as Delete arrives as Escape and more, which can include a digit.
+        if [[ $choice == $'\e' ]]; then
+            while read -r -n 1 -t 0.05; do :; done
+        fi
         if [[ $choice =~ ^[1-9][0-9]?$ ]] && ((choice <= $#)); then
             target=${!choice}
             return 0
@@ -54,7 +58,7 @@ android_pick_device() {
 # a model or device name that contains it. With neither set, a person at a terminal gets the
 # only physical device or is asked, and anyone else gets the list and an error.
 android_select_device() {
-    local target=${1:-${ANDROID_SERIAL:-}} wanted listing serial state model name
+    local target=${1:-${ANDROID_SERIAL:-}} wanted wanted_name listing serial state model name product
     local -a physical=() emulators=() waiting=() matches=() waiting_matches=()
     local -A models=() states=()
     if ! command -v adb >/dev/null; then
@@ -63,29 +67,39 @@ android_select_device() {
     fi
     listing=$(adb devices -l) || return 1
     wanted=${target,,}
-    while IFS='|' read -r serial state model name; do
+    # adb prints the spaces in a name as underscores.
+    wanted_name=${wanted// /_}
+    # A whole address must not also match a longer one, which is another device's.
+    [[ ! $wanted =~ ^[0-9]+(\.[0-9]+){3}$ ]] || wanted+=:
+    while IFS='|' read -r serial state model name product; do
         models[$serial]=$model
         states[$serial]=$state
         if [[ $state != device ]]; then
             waiting+=("$serial")
         # An emulator reached over the network has an address for a serial.
-        elif [[ $serial == emulator-* || ${model,,} == *sdk_gphone* || ${model,,} == *android_sdk* ]]; then
+        elif [[ $serial == emulator-* || ${model,,} == *android_sdk* || $product == *sdk_* || $name == @(emu|generic)* ]]; then
             emulators+=("$serial")
         else
             physical+=("$serial")
         fi
-        if [[ ${serial,,} == "$wanted"* || ${model,,} == *"$wanted"* || ${name,,} == *"$wanted"* ]]; then
+        if [[ ${serial,,} == "$wanted"* || ${model,,} == *"$wanted_name"* || ${name,,} == *"$wanted_name"* ]]; then
             if [[ $state == device ]]; then matches+=("$serial"); else waiting_matches+=("$serial"); fi
         fi
     done < <(awk '/^List of devices/ { listed = 1; next }
         listed && NF > 1 {
-            state = $2 == "no" ? "no permissions" : $2
-            model = name = ""
-            for (i = 3; i <= NF; i++) {
+            # A serial can contain spaces: adb numbers a wireless device it finds twice.
+            for (at = 2; at < NF && $at !~ /^(device|offline|unauthorized|authorizing|connecting|recovery|rescue|sideload|bootloader|host|detached|no)$/; at++);
+            if (at == NF && $at ~ /:/) at = 2
+            serial = $1
+            for (i = 2; i < at; i++) serial = serial " " $i
+            state = $at == "no" ? "no permissions" : $at
+            model = name = product = ""
+            for (i = at + 1; i <= NF; i++) {
                 if ($i ~ /^model:/) model = substr($i, 7)
                 if ($i ~ /^device:/) name = substr($i, 8)
+                if ($i ~ /^product:/) product = substr($i, 9)
             }
-            print $1 "|" state "|" model "|" name
+            print serial "|" state "|" model "|" name "|" product
         }' <<<"$listing")
     local -a ready=("${physical[@]}" "${emulators[@]}")
 
@@ -100,6 +114,13 @@ android_select_device() {
             matches=() waiting_matches=()
             if [[ ${states[$serial]} == device ]]; then matches=("$serial"); else waiting_matches=("$serial"); fi
         done
+        # One that waits for its owner's permission may be the one that was meant. One that is
+        # offline may be an old connection to the same device.
+        if ((${#matches[@]} > 0)); then
+            for serial in "${waiting_matches[@]}"; do
+                [[ ${states[$serial]} != unauthorized ]] || matches+=("$serial")
+            done
+        fi
         if ((${#matches[@]} > 1)); then
             echo "$target matches several devices; name one with --target or ANDROID_SERIAL:" >&2
             android_describe "${matches[@]}" >&2
@@ -148,7 +169,7 @@ android_cap_target() {
     name=$(adb emu avd name) || return
     name=${name%%$'\n'*}
     name=${name%$'\r'}
-    if [[ -z $name ]]; then
+    if [[ -z $name || $name == KO:* ]]; then
         echo "Could not read the name of the virtual device on $ANDROID_SERIAL." >&2
         return 1
     fi
