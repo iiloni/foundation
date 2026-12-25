@@ -26,6 +26,9 @@ belongs here.
   jsdom, as in the apps. The Java under `files/apps/web/android` is not compiled here: run the
   Android unit tests in an app that takes it. The CSS is linted but not built here: compare the built
   CSS of each app that takes it, before and after.
-- Work on a branch in a worktree and open a draft PR. Merge only once the owner approves.
+- Work on a branch in a worktree and open a draft PR. Merge only once the owner approves. The one
+  exception is a fix for a test flake that meets the conditions in the orchestrators' playbook
+  ("Shared Code"): it never touches the scripts that decide what a PR must pass, weakens a test or
+  changes how an app behaves.
 - `node` on the development server is older than `.nvmrc`; the tools must run on both.
 - End commit messages with the `Co-Authored-By` trailer: the apps' rulesets require it on sync commits.

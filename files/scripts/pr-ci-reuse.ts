@@ -76,7 +76,7 @@ export async function reusablePrRun(
     }
 
     // A newer attempt to test this snapshot takes precedence over an older pass.
-    // Draft validation can fail for lack of approval even when every test job passed.
+    // The gate can fail for lack of approval even when every test job passed.
     const completed = run.conclusion === 'success' || run.conclusion === 'failure';
     return completed &&
       passed(recorded) &&
