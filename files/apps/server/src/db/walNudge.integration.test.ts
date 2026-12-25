@@ -40,6 +40,14 @@ describe.skipIf(!base)('the WAL nudge against Postgres', () => {
     await sender?.end();
     await admin?.end();
     if (control) {
+      // The replication client can finish closing before Postgres has ended its connection, and a
+      // database with an active logical slot can't be dropped, even with FORCE.
+      await vi.waitUntil(
+        async () =>
+          !(await control`SELECT FROM pg_replication_slots WHERE database = ${name} AND active`)
+            .length,
+        { timeout: 10_000 },
+      );
       await control`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = ${name}`;
       await control`DROP DATABASE IF EXISTS ${control(name)} WITH (FORCE)`;
       await control`DROP ROLE IF EXISTS ${control(name)}`;
