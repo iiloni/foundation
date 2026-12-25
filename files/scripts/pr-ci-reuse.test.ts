@@ -38,6 +38,27 @@ test('draft CI can be reused after all four required jobs pass', async () => {
   );
 });
 
+test('a draft gate that passes before approval keeps its full run reusable', async () => {
+  const waiting = result('checks before approval');
+  const green = { conclusion: 'success' };
+  const full = { jobs: [waiting, ...fullJobs()] };
+  assert.equal(
+    await reusablePrRun(request, { workflow_runs: [run(20, green)] }, async () => full),
+    20,
+  );
+  // Removing `run e2e` starts a run without E2E, which must not hide the full one before it.
+  const withoutE2e = [
+    waiting,
+    { ...result('check'), steps: [result(marker, 'skipped')] },
+    ...e2eJobs.map((name) => result(name, 'skipped')),
+  ];
+  const runs = { workflow_runs: [run(20, green), run(30, green)] };
+  const reused = await reusablePrRun(request, runs, async (id) =>
+    id === 20 ? full : { jobs: withoutE2e },
+  );
+  assert.equal(reused, 20);
+});
+
 test('a PR run must record the exact PR number and checked-out merge SHA', async () => {
   for (const stepName of [
     'Run pnpm check',
@@ -223,6 +244,13 @@ test('a missing, incomplete or failed latest PR run never falls back to an older
   ]) {
     assert.equal(await mainRun([pr], [approved, { ...approved, id: 24, ...changes }]), null);
   }
+});
+
+test('a green run before approval is not validation, even beside an older approved run', async () => {
+  const jobs = [{ ...gate, name: 'checks before approval' }, ...fullJobs()];
+  assert.equal(await mainRun([pr], [approved], jobs), null);
+  const older = run(20, { head_sha: head, conclusion: 'success' });
+  assert.equal(await mainRun([pr], [older, approved], jobs, 'full', [gate, ...fullJobs()]), null);
 });
 
 test('main requires the successful validation step for the exact tree, PR and parent', async () => {

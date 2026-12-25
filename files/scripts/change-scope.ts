@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 const documentation = [
   /^docs\//,
+  /^\.claude\/rules\//,
   /^[^/]+\.md$/,
   /^\.github\/pull_request_template\.md$/,
   /^LICENSE$/,
