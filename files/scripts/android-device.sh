@@ -172,7 +172,7 @@ android_install() {
     output=$(adb install -r -t "$fast" "$apk" 2>&1) || status=$?
     printf '%s\n' "$output"
     if ((status == 0)); then
-        # platform-tools 37.0.1 cannot read any device's Android version, so it never does.
+        # platform-tools 37.0.1 does this on Android 16 and 17, whose version it fails to read.
         [[ $output != *"Fast Deploy is only compatible"* ]] ||
             echo "This version of adb sent the whole app. Update platform-tools to send only what changed."
         return 0
