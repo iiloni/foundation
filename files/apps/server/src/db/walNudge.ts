@@ -20,6 +20,8 @@ const isConnectionError = (error: unknown) =>
  * created just before it had not streamed back. Any later commit wakes the process, and it then
  * sends what it missed.
  *
+ * Only `begin` is covered, so write synced tables in a transaction, single statements too.
+ *
  * Fixed upstream in postgres/postgres@212624da5b. Remove this once every supported Postgres is a
  * release that has it; 17.12 and 18.7 do not.
  */
@@ -37,7 +39,7 @@ export function nudgeWalAfterCommits(client: Sql, delay = WAL_NUDGE_MS) {
 
   /**
    * Postgres shows a WAL sender's position only to superusers and `pg_read_all_stats`. For any
-   * other role, such as the one in `deploy/combined`, `behind` is null, and this goes by whether
+   * other role, such as an app's own on a shared server, `behind` is null, and this goes by whether
    * anything was written since the last check. It then says so once more, for a commit that the
    * first nudge came too soon after. Reads and an idle server write nothing.
    */

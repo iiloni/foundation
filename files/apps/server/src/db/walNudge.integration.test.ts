@@ -23,7 +23,7 @@ describe.skipIf(!base)('the WAL nudge against Postgres', () => {
   beforeAll(async () => {
     control = postgres(base!, { max: 1 });
     await control`CREATE DATABASE ${control(name)}`;
-    // As `deploy/combined` makes the app's role: Postgres hides the WAL sender's position from it.
+    // As an app's own role on a shared server: Postgres hides the WAL sender's position from it.
     await control.unsafe(`CREATE ROLE ${name} LOGIN REPLICATION PASSWORD '${name}'`);
     admin = postgres(url(), { max: 1 });
     await admin`CREATE TABLE things (id int)`;
@@ -34,7 +34,7 @@ describe.skipIf(!base)('the WAL nudge against Postgres', () => {
     // Connects to replicate, as Electric does.
     sender = postgres(url(), { max: 1, publications: 'alltables' });
     await sender.subscribe('*', () => {});
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await sender?.end();
@@ -45,7 +45,7 @@ describe.skipIf(!base)('the WAL nudge against Postgres', () => {
       await control`DROP ROLE IF EXISTS ${control(name)}`;
       await control.end();
     }
-  });
+  }, 60_000);
 
   const nudges = async () =>
     (
