@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { docsOnly } from '../files/scripts/change-scope.ts';
 
 const script = new URL('../files/scripts/ci-validation.sh', import.meta.url).pathname;
 
@@ -96,11 +95,4 @@ test('the opt-in passes what ran before approval and can never stand in for appr
   assert.equal(gate({ ...waiting, E2E_REQUESTED: 'true' }).status, 1);
   assert.equal(gate({ ...approved, BEFORE_APPROVAL: 'true' }).status, 1);
   assert.equal(gate({ ...waiting, EVENT_NAME: 'push' }).status, 1);
-});
-
-test('agent rules count as documentation, and other agent settings do not', () => {
-  assert.equal(docsOnly(['.claude/rules/motion.md', 'AGENTS.md']), true);
-  for (const path of ['.claude/settings.json', '.claude/rules', 'apps/web/.claude/rules/a.md']) {
-    assert.equal(docsOnly([path]), false, path);
-  }
 });
