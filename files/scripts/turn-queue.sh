@@ -4,23 +4,32 @@
 # repo on the host, Fetch's own implementation included: see docs/turn-queue.md in
 # iiloni/foundation before changing either.
 
-# What a run needs to have available before it starts, in MB: what the largest kind grows by,
-# and a margin. DEV_RUN_MEMORY_MB overrides it, and 0 turns the check off.
-run_memory_mb=6144
+# What a run needs to have available before it starts, in MB: what it was measured to grow by, and
+# a margin. $1 is the run as its slot describes it. DEV_RUN_MEMORY_MB overrides it for all, and 0
+# turns the check off.
+run_memory_mb() {
+    case $1 in
+        test* | e2e*) echo "${DEV_RUN_MEMORY_MB:-4096}" ;;
+        *) echo "${DEV_RUN_MEMORY_MB:-6144}" ;;
+    esac
+}
 # Free swap absorbs a run that grows further than that. Whatever is missing from this much swap
 # has to be available in memory instead.
 run_swap_mb=1024
 # A smaller machine may never have that much, so a run asks for this share of it at most.
 run_memory_share=4
+# Seconds until a run has grown to most of what it needs, going by those measured.
+memory_settle=60
 # Seconds between looks, between reminders, and until a run gives up.
 memory_poll=5 memory_remind=300 memory_limit=1800
 meminfo=/proc/meminfo
 
-# Whether there is memory for one more run. Sets memory_free, memory_needed and memory_starting.
-# Runs that began within the last minute have yet to grow, so each has its need set aside:
-# otherwise several would start on the same free memory. $1 is the slot this run holds, if any.
+# Whether there is memory for the run $1. Sets memory_free, memory_needed and memory_starting.
+# Runs that began within memory_settle have yet to grow, so each has its need set aside:
+# otherwise several would start on the same free memory. $2 is the slot this run holds, if any.
 has_run_memory() {
-    local key value total=0 swap=0 cushion=0 share need=${DEV_RUN_MEMORY_MB:-$run_memory_mb}
+    local key value inode path total=0 swap=0 cushion=0 share need held
+    need=$(run_memory_mb "$1")
     # On GitHub a run has the machine to itself.
     [[ -r $meminfo && -z ${GITHUB_ACTIONS:-} && $need != 0 ]] || return 0
     memory_free=
@@ -34,12 +43,17 @@ has_run_memory() {
     [[ -n $memory_free ]] || return 0
     ((swap >= run_swap_mb)) || cushion=$((run_swap_mb - swap))
     share=$((total / run_memory_share))
-    ((need <= share)) || need=$share
-    ((need + cushion <= share)) || cushion=$((share - need))
-    # /proc/locks tells which slots are held without taking them, which only the gate's holder may.
-    memory_starting=$(find "$turn_dir" -name 'slot-[0-9]*.lock' ! -name "slot-${1:-none}.lock" \
-        -newermt '1 minute ago' -printf ':%i \n' | grep -cFf - /proc/locks) || true
-    memory_needed=$((need * (1 + ${memory_starting:-0}) + cushion))
+    memory_needed=$((need + cushion < share ? need + cushion : share))
+    memory_starting=0
+    # This tells which slots are held without taking them, which only the gate's holder may.
+    held=$(</proc/locks)
+    while read -r inode path; do
+        [[ $held == *":$inode "* ]] || continue
+        need=$(run_memory_mb "$(<"$path")")
+        memory_needed=$((memory_needed + (need < share ? need : share)))
+        memory_starting=$((memory_starting + 1))
+    done < <(find "$turn_dir" -name 'slot-[0-9]*.lock' ! -name "slot-${2:-none}.lock" \
+        -newermt "$memory_settle seconds ago" -printf '%i %p\n')
     ((memory_free >= memory_needed))
 }
 
@@ -47,7 +61,7 @@ has_run_memory() {
 # so other repos' runs pass. memory_waited adds up over the times a run comes back here.
 wait_for_memory() {
     local state
-    until has_run_memory; do
+    until has_run_memory "$1"; do
         state="$memory_free MB is available and it needs $memory_needed MB"
         ((memory_starting == 0)) || state+=", as $memory_starting just started"
         if ((memory_waited >= memory_limit)); then
@@ -113,7 +127,7 @@ wait_for_turn() {
     while :; do
         wait_for_memory "$1" || return
         wait_for_slot "$1" || return
-        if has_run_memory "$slot"; then
+        if has_run_memory "$1" "$slot"; then
             echo "$1 in $repo_root since $(date +%H:%M)" >"$lock"
             # Let the next run in line take the head of the queue.
             exec 7>&-

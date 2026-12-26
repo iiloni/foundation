@@ -23,7 +23,7 @@ const command = `set -euo pipefail
 repo_root=$PWD
 source "$0"
 eval "\${SETUP:-}"
-wait_for_turn check
+wait_for_turn "\${KIND:-check}"
 echo admitted
 read -r finish`;
 
@@ -348,6 +348,28 @@ test('gives its slot back if the memory went to something else while it queued',
   setFree(20);
   await waiting.waitFor('admitted');
   await waiting.release();
+});
+
+test('asks for less for tests than for a check, and sets as much aside', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  const SETUP = `${fixture.env.SETUP}; memory_remind=60`;
+  const env = { ...fixture.env, DEV_RUN_MEMORY_MB: undefined, SETUP };
+  fixture.setFree(5);
+  const check = fixture.run('check', env);
+  await check.waitFor('5120 MB is available and it needs 6144 MB.');
+  const e2e = fixture.run('e2e', { ...env, KIND: 'e2e' });
+  await e2e.waitFor('admitted');
+  await check.waitFor('needs 10240 MB, as 1 just started.');
+  const second = fixture.run('test', { ...env, KIND: 'test' });
+  await second.waitFor('5120 MB is available and it needs 8192 MB, as 1 just started.');
+  await e2e.release();
+  // A run that is over needs nothing.
+  await second.waitFor('admitted');
+  await second.release();
+  fixture.setFree(6);
+  await check.waitFor('admitted');
+  await check.release();
 });
 
 test('asks for more memory when swap is full', async (t) => {
