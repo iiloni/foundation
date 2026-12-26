@@ -24,7 +24,6 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { z } from 'zod';
@@ -33,11 +32,15 @@ import { requiredJobs } from '../files/scripts/pr-ci-reuse.ts';
 import { failedTests } from '../files/scripts/repeat-failures.ts';
 import { passedCi, standingFailures } from '../files/scripts/wait-for-ci.ts';
 import { apps as knownApps } from './apps.ts';
+import { ask, forget, type Gh, loadMemory, RateLimited, reader } from './github-quota.ts';
 
 const HOUR = 60 * 60_000;
 /** The schedule is every 4 hours, and GitHub can start it late. */
 const OVERDUE = 5 * HOUR;
 const LONGEST_RUN = 4 * HOUR;
+/** GitHub's request limit starts anew every hour, so two hours without a check is a problem. */
+const LONGEST_PAUSE = 2 * HOUR;
+const DAY = 24 * HOUR;
 /** How long a run that was started, or a rerun, may take to show up. */
 const APPEARS = HOUR;
 const REPEAT_JOB = 'repeat failures';
@@ -124,7 +127,7 @@ const commitSchema = z.object({
 /** Everything outside this process, for one app. */
 export type World = {
   now: () => number;
-  /** Reads from the app's repository on GitHub. */
+  /** Reads from the app's repository on GitHub. Throws `RateLimited` like the next two. */
   read: (endpoint: string) => Promise<unknown>;
   /** Changes something there. */
   post: (endpoint: string, fields?: Record<string, string>) => Promise<void>;
@@ -223,7 +226,9 @@ function github(world: World, config: AppConfig) {
     ofCommit: async (sha: string) => ({ workflow_runs: await list(`head_sha=${sha}`) }),
     /** Every full run on `main`, whatever started it, oldest first. */
     fullRuns: async () => {
-      const from = Math.max(Date.parse(config.watchFrom), world.now() - 30 * 24 * HOUR);
+      // A whole day, so that the next check asks the same and an unchanged answer is free.
+      const month = Math.floor(world.now() / DAY - 30) * DAY;
+      const from = Math.max(Date.parse(config.watchFrom), month);
       const created = `created=%3E%3D${new Date(from).toISOString().slice(0, 19)}Z`;
       const scheduled = await list(`event=schedule&branch=main&${created}`);
       const manual: Run[] = [];
@@ -332,19 +337,24 @@ async function whatFailed(hub: Github, world: World, run: Run) {
     tests = failedTests(await world.reports(run.id)).map(
       ({ project, file, line, title }) => `[${project}] ${file}:${line} › ${title}`,
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof RateLimited) throw error;
     // The jobs' names and the link still say where to look.
   }
   return { jobs: [...names], tests };
 }
 
-/** Checks one app. Problems are collected, so that one of them does not hide the others. */
+/**
+ * Checks one app. Problems are collected, so that one of them does not hide the others. Only
+ * GitHub's limit ends the check, with `RateLimited`: a later one goes on where this one stopped.
+ */
 export async function checkApp(name: string, config: AppConfig, state: AppState, world: World) {
   const errors: string[] = [];
   const attempt = async (what: string, step: () => Promise<void>) => {
     try {
       await step();
     } catch (error) {
+      if (error instanceof RateLimited) throw error;
       errors.push(`${name}, ${what}: ${error instanceof Error ? error.message : error}`);
     }
   };
@@ -361,6 +371,20 @@ export async function checkApp(name: string, config: AppConfig, state: AppState,
       at: world.now(),
     });
     world.save();
+  };
+
+  /** Saved first, so that no crash can lead to a second one. GitHub's limit means it did nothing. */
+  const change = async (endpoint: string, undo: () => void, fields?: Record<string, string>) => {
+    world.save();
+    try {
+      await world.post(endpoint, fields);
+    } catch (error) {
+      if (error instanceof RateLimited) {
+        undo();
+        world.save();
+      }
+      throw error;
+    }
   };
 
   async function report(key: string, title: string, facts: string[], run?: Run) {
@@ -383,6 +407,7 @@ export async function checkApp(name: string, config: AppConfig, state: AppState,
   }
 
   let runs: Run[] = [];
+  let limited: unknown;
   await attempt('full runs', async () => {
     runs = await hub.fullRuns();
     for (const sha of new Set(runs.map((run) => run.head_sha))) {
@@ -412,10 +437,10 @@ export async function checkApp(name: string, config: AppConfig, state: AppState,
           return;
         }
         if (verdict === 'rerun') {
-          // Saved first, so that no crash can lead to a second rerun.
           state.reruns[run.id] = world.now();
-          world.save();
-          await world.post(`actions/runs/${run.id}/rerun-failed-jobs`);
+          await change(`actions/runs/${run.id}/rerun-failed-jobs`, () => {
+            delete state.reruns[run.id];
+          });
           return;
         }
         if (verdict === 'again') {
@@ -462,16 +487,22 @@ export async function checkApp(name: string, config: AppConfig, state: AppState,
         );
         return;
       }
+      const before = state.started;
       state.started = { at: world.now(), oldest: oldest.sha };
-      world.save();
-      await world.post('actions/workflows/ci.yml/dispatches', { ref: 'main' });
+      const undo = () => {
+        state.started = before;
+      };
+      await change('actions/workflows/ci.yml/dispatches', undo, { ref: 'main' });
     });
+  }).catch((error) => {
+    limited = error;
   });
 
   for (const [key, incident] of Object.entries(state.incidents)) {
     if (incident.told) continue;
     await attempt(key, () => deliver(name, key, incident, config, world));
   }
+  if (limited) throw limited;
   if (!errors.length) {
     state.checkedAt = world.now();
     world.save();
@@ -584,26 +615,24 @@ export function loadState(path: string, readOnly = false) {
   }
 }
 
-export function saveState(path: string, state: z.infer<typeof stateSchema>) {
+export function saveState(path: string, state: object) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(`${path}.new`, JSON.stringify(state, null, 1));
   renameSync(`${path}.new`, path);
 }
 
-/** GitHub refuses a read now and then. Only for reads: a change may have worked all the same. */
-export async function patiently<T>(
-  read: () => Promise<T>,
-  sleep: (ms: number) => Promise<unknown> = setTimeout,
+/** The apps that GitHub's limit has kept from being checked for too long. */
+export function unchecked(
+  apps: Record<string, AppConfig>,
+  state: Record<string, AppState>,
+  now: number,
 ) {
-  for (const wait of [5_000, 20_000]) {
-    try {
-      return await read();
-    } catch (error) {
-      if (/HTTP 404/.test(String(error))) throw error;
-      await sleep(wait);
-    }
-  }
-  return read();
+  return Object.entries(state)
+    .filter(([slug, { checkedAt }]) => {
+      const app = apps[slug];
+      return app && now - Math.max(checkedAt, Date.parse(app.watchFrom)) > LONGEST_PAUSE;
+    })
+    .map(([slug]) => slug);
 }
 
 async function main() {
@@ -627,26 +656,44 @@ async function main() {
   const exec = promisify(execFile);
   const run = async (command: string, args: string[]) =>
     (await exec(command, args, { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 })).stdout;
+  const gh: Gh = async (args) => {
+    try {
+      return await run('gh', args);
+    } catch (error) {
+      // It also fails on answers such as "not modified", after printing them.
+      const { stdout } = error as { stdout?: string };
+      if (stdout?.startsWith('HTTP/')) return stdout;
+      throw error;
+    }
+  };
 
+  const memoryPath = `${statePath.replace(/\.json$/, '')}-github.json`;
+  const memory = loadMemory(memoryPath);
+  const { read, spent } = reader(gh, memory);
   const problems: string[] = [];
-  for (const { slug, name, repo } of knownApps) {
+  let limited = memory.pausedUntil > Date.now() ? new RateLimited(memory.pausedUntil) : null;
+  for (const { slug, name, repo } of limited ? [] : knownApps) {
     try {
       const raw = ['-H', 'Accept: application/vnd.github.raw+json'];
       const endpoint = `repos/${repo}/contents/.github/workflows/ci.yml?ref=main`;
-      const switchedOn = hasSchedule(await patiently(() => run('gh', ['api', ...raw, endpoint])));
+      const switchedOn = hasSchedule(z.string().parse(await read(endpoint, raw)));
       const app = config.apps[slug];
       if (!switchedOn) {
         console.log(`${name}: no scheduled full run`);
+        // Nothing to look at is a check too, for an app that was switched back.
+        if (state[slug] && !values.status) {
+          state[slug].checkedAt = Date.now();
+          saveState(statePath, state);
+        }
         continue;
       }
       if (!app) throw new Error('has a scheduled full run, but the config leaves it out');
       state[slug] ??= emptyState();
       const world: World = {
         now: Date.now,
-        read: async (path) =>
-          JSON.parse(await patiently(() => run('gh', ['api', `repos/${repo}/${path}`]))),
+        read: (path) => read(`repos/${repo}/${path}`),
         post: async (path, fields) => {
-          await run('gh', act(repo, path, fields));
+          await ask(gh, act(repo, path, fields).slice(1), Date.now());
           console.log(`${name}: ${path}`);
         },
         reports: async (id) => {
@@ -659,6 +706,10 @@ async function main() {
             return globSync('**/*.json', { cwd: directory }).map((path) =>
               JSON.parse(readFileSync(join(directory, path), 'utf8')),
             );
+          } catch (error) {
+            // This command does not say when the limit ends, which takes an hour at most.
+            if (/rate limit/i.test(String(error))) throw new RateLimited(Date.now() + HOUR);
+            throw error;
           } finally {
             rmSync(directory, { recursive: true, force: true });
           }
@@ -684,8 +735,23 @@ async function main() {
         problems.push(...(await checkApp(name, app, state[slug], world)));
       }
     } catch (error) {
+      if (error instanceof RateLimited) {
+        limited = error;
+        break;
+      }
       problems.push(`${name}: ${error instanceof Error ? error.message : error}`);
     }
+  }
+  if (!values.status) {
+    memory.pausedUntil = limited?.until ?? 0;
+    saveState(memoryPath, forget(memory, Date.now()));
+  }
+  console.log(`GitHub: ${spent.counted} answers counted, ${spent.unchanged} unchanged`);
+  if (limited) {
+    console.log(limited.message);
+    const late = unchecked(config.apps, state, Date.now());
+    if (values.status) problems.push(`${limited.message} This status is incomplete.`);
+    else if (late.length) problems.push(`Not checked for over 2 hours: ${late.join(', ')}`);
   }
   if (problems.length) throw new Error(problems.join('\n'));
 }

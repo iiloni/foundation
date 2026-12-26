@@ -98,6 +98,11 @@ install the timer, which also starts whenever the server boots, with the owner's
    `~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and
    `systemctl --user enable --now full-runs.timer`.
 
+Everything that uses the owner's sign-in shares GitHub's 5,000 requests an hour. The tool names the
+ETag of each earlier answer (`tools/github-quota.ts`), because an unchanged one is not counted. When
+the limit is reached, it asks nothing more until the time that GitHub gives, and goes on from there.
+That is a problem to report only once an app has not been checked for over 2 hours.
+
 `--status` changes nothing. It prints the last full run of each app and what blocks its releases, and
 fails if the checks themselves have stopped. `systemctl --user disable --now full-runs.timer` turns
 the tool off; releases still refuse a commit whose full run failed.

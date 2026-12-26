@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { requiredJobs } from '../files/scripts/pr-ci-reuse.ts';
+import { RateLimited } from '../tools/github-quota.ts';
 import {
   type AppConfig,
   type AppState,
@@ -12,9 +13,9 @@ import {
   emptyState,
   loadState,
   parseConfig,
-  patiently,
   saveState,
   statusOf,
+  unchecked,
   uuidv7,
   type World,
 } from '../tools/watch-full-runs.ts';
@@ -64,6 +65,8 @@ class Fake {
   fatal = true;
   private dead = false;
   broken: RegExp | null = null;
+  /** What GitHub's request limit stops. */
+  limited: RegExp | null = null;
 
   now = () => start + this.hours * HOUR;
 
@@ -115,6 +118,7 @@ class Fake {
       now: this.now,
       read: async (endpoint) => {
         if (this.dead || this.broken?.test(endpoint)) throw new Error('offline');
+        if (this.limited?.test(endpoint)) throw new RateLimited(this.now() + HOUR);
         const url = new URL(endpoint, 'https://example.com/');
         const query = url.searchParams;
         const page = Number(query.get('page') ?? 1);
@@ -151,9 +155,13 @@ class Fake {
         return { status, total_commits: commits.length, commits };
       },
       post: async (endpoint) => {
+        if (this.limited?.test(endpoint)) throw new RateLimited(this.now() + HOUR);
         this.effect(() => this.posts.push(endpoint));
       },
-      reports: async () => [],
+      reports: async (run) => {
+        if (this.limited?.test(`reports ${run}`)) throw new RateLimited(this.now() + HOUR);
+        return [];
+      },
       board: async (tool, input) => {
         if (this.dead || this.broken?.test(tool)) throw new Error('offline');
         const all = [...this.tasks.values()];
@@ -596,21 +604,55 @@ test('operation IDs are valid UUIDv7s', () => {
   assert.equal(Number.parseInt(ids[0].replaceAll('-', '').slice(0, 12), 16), now);
 });
 
-test('a refused read is tried twice more, unless the answer is that nothing is there', async () => {
-  const reading = async (failures: number, message: string) => {
-    let reads = 0;
-    const waits: number[] = [];
-    const answer = await patiently(
-      async () => {
-        if (reads++ < failures) throw new Error(message);
-        return 'answer';
-      },
-      async (ms) => waits.push(ms),
-    ).catch((error) => error.message);
-    return [answer, reads, waits.length];
-  };
-  assert.deepEqual(await reading(0, 'HTTP 403'), ['answer', 1, 0]);
-  assert.deepEqual(await reading(2, 'HTTP 403'), ['answer', 3, 2]);
-  assert.deepEqual(await reading(3, 'HTTP 403'), ['HTTP 403', 3, 2]);
-  assert.deepEqual(await reading(3, 'HTTP 404'), ['HTTP 404', 1, 0]);
+test('used up quota says nothing about a run, and the next check goes on from there', async () => {
+  // Wherever it stops, this ends as it would have without the limit.
+  const cases: [string, (fake: Fake) => void, string, [number, number, number]][] = [
+    ['confirmed', (fake) => red(fake, 1, 1), '', [0, 1, 1]],
+    ['to rerun', (fake) => red(fake, 1, 1, 'success'), 'rerun', [1, 0, 0]],
+    ['overdue', () => {}, 'dispatches', [1, 0, 0]],
+  ];
+  for (const [name, setUp, post, expected] of cases) {
+    for (const limit of [
+      /event=schedule/,
+      /event=workflow/,
+      /jobs/,
+      /commits/,
+      /reports/,
+      /rerun|dispatches$/,
+    ]) {
+      const fake = new Fake();
+      setUp(fake);
+      fake.limited = limit;
+      const at = `${name}, ${limit}`;
+      const stopped = await fake.check().then(
+        () => false,
+        (error) => error instanceof RateLimited,
+      );
+      if (stopped) {
+        assert.deepEqual([fake.tasks.size, fake.messages.length], [0, 0], at);
+        assert.equal(JSON.parse(fake.saved).checkedAt, 0, at);
+      }
+      fake.limited = null;
+      // Late enough that a rerun which was never made, but remembered, would now count as lost.
+      fake.hours += fake.posts.length ? 0.25 : 1.5;
+      assert.deepEqual(await fake.check(), [], at);
+      const found = [fake.posts.length, fake.tasks.size, fake.messages.length];
+      assert.deepEqual(found, expected, at);
+      if (post) assert.match(fake.posts[0], new RegExp(post), at);
+    }
+  }
+});
+
+test('an app that the limit kept unchecked for over two hours is a problem', () => {
+  const now = start + 10 * HOUR;
+  const late = (hours: number, watchFrom = config.watchFrom) =>
+    unchecked(
+      { throw: { ...config, watchFrom } },
+      { throw: { ...emptyState(), checkedAt: now - hours * HOUR }, dial: emptyState() },
+      now,
+    );
+  assert.deepEqual(late(1.9), []);
+  assert.deepEqual(late(2.1), ['throw']);
+  // One that was only just switched over has had no time yet.
+  assert.deepEqual(late(9, '2026-12-20T09:00:00Z'), []);
 });
