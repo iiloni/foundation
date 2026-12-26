@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -14,7 +22,8 @@ const library = join(import.meta.dirname, 'turn-queue.sh');
 const command = `set -euo pipefail
 repo_root=$PWD
 source "$0"
-wait_for_turn check
+eval "\${SETUP:-}"
+wait_for_turn "\${KIND:-check}"
 echo admitted
 read -r finish`;
 
@@ -27,6 +36,7 @@ function slotFixture(t: TestContext) {
   }
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acme-turn-queue-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const slots = join(dir, 'slots');
   const repos = new Set<string>();
 
   function repo(name: string) {
@@ -51,10 +61,11 @@ function slotFixture(t: TestContext) {
     const inherited: Env = { ...process.env };
     delete inherited.ACME_TEST_SLOTS;
     delete inherited.DEV_TEST_SLOTS;
+    delete inherited.GITHUB_ACTIONS;
     const child = spawn('bash', ['-c', command, library], {
       cwd: path,
       detached: true,
-      env: { ...inherited, DEV_TURN_DIR: join(dir, 'slots'), ...env },
+      env: { ...inherited, DEV_TURN_DIR: slots, DEV_RUN_MEMORY_MB: '0', ...env },
     });
     const closed = once(child, 'close');
     t.after(() => {
@@ -94,7 +105,7 @@ function slotFixture(t: TestContext) {
     };
   }
 
-  return { dir, run };
+  return { dir, slots, run };
 }
 
 type Fixture = NonNullable<ReturnType<typeof slotFixture>>;
@@ -235,3 +246,172 @@ os.totalmem = () => ${memory};
     await waiting.release();
   });
 }
+
+// A made-up machine, whose clock runs fast while a run waits.
+function memoryFixture(t: TestContext, totalGb = 32) {
+  const fixture = slotFixture(t);
+  if (!fixture) return null;
+  if (!existsSync('/proc/locks')) {
+    t.skip('requires /proc');
+    return null;
+  }
+  const meminfo = join(fixture.dir, 'meminfo');
+  const setFree = (gb: number, swapGb = 4) =>
+    writeFileSync(
+      meminfo,
+      `MemTotal: ${totalGb * 1024 ** 2} kB\nMemFree: 1 kB\nMemAvailable: ${gb * 1024 ** 2} kB\nSwapFree: ${swapGb * 1024 ** 2} kB\n`,
+    );
+  const env = {
+    DEV_TEST_SLOTS: '2',
+    DEV_RUN_MEMORY_MB: '4096',
+    SETUP: `meminfo=${meminfo} memory_limit=1000000; sleep() { command sleep 0.02; }`,
+  };
+  return { ...fixture, meminfo, setFree, env };
+}
+
+test('waits for memory outside the queue, and says so once', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  const { setFree, env } = fixture;
+  setFree(3);
+  const waiting = fixture.run('tree', { ...env, SETUP: `memory_remind=1000000; ${env.SETUP}` });
+  await waiting.waitFor('Waiting for memory to run check');
+  assert.match(waiting.output(), /3072 MB is available and it needs 4096 MB\./);
+  // It holds neither the gate nor a slot, so a run that needs no memory passes it.
+  const other = fixture.run('other', { DEV_TEST_SLOTS: '1' });
+  await other.waitFor('admitted');
+  await other.release();
+  assert.doesNotMatch(waiting.output(), /admitted/);
+  setFree(5);
+  await waiting.waitFor('admitted');
+  assert.equal(waiting.output().match(/Waiting for memory/g)?.length, 1);
+  await waiting.release();
+});
+
+test('reminds while it waits for memory, then gives up', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  const { setFree, env } = fixture;
+  setFree(1);
+  const run = fixture.run('tree', {
+    ...env,
+    SETUP: `${env.SETUP}; memory_remind=60 memory_limit=120`,
+  });
+  assert.deepEqual(await run.exited(), [1, null]);
+  assert.equal(run.output().match(/Waiting for memory/g)?.length, 2);
+  assert.match(run.output(), /Gave up on check after waiting 2 minutes for memory: 1024 MB/);
+  assert.match(run.output(), /DEV_RUN_MEMORY_MB/);
+  assert.doesNotMatch(run.output(), /admitted/);
+});
+
+test('lets only one of several waiting runs start on the same free memory', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  const { setFree, env } = fixture;
+  setFree(1);
+  const runs = [fixture.run('one', env), fixture.run('two', env)];
+  for (const run of runs) await run.waitFor('Waiting for memory');
+  setFree(6);
+  const started = () => runs.filter((run) => run.output().includes('admitted'));
+  while (started().length === 0) await delay(20);
+  await delay(500);
+  const [first, ...others] = started();
+  assert.ok(first);
+  assert.equal(others.length, 0);
+  const second = runs.find((run) => run !== first);
+  assert.ok(second);
+  // After three minutes the first has grown, so what is still available is really free.
+  const earlier = new Date(Date.now() - 181_000);
+  utimesSync(join(fixture.slots, 'slot-1.lock'), earlier, earlier);
+  await second.waitFor('admitted');
+  await first.release();
+  await second.release();
+});
+
+test('gives its slot back if the memory went to something else while it queued', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  const { setFree } = fixture;
+  const env = { ...fixture.env, DEV_TEST_SLOTS: '1' };
+  setFree(20);
+  const holder = fixture.run('holder', env);
+  await holder.waitFor('admitted');
+  const waiting = fixture.run('tree', env);
+  await waiting.waitFor('Waiting for a free dev test slot');
+  setFree(2);
+  await holder.release();
+  await waiting.waitFor('Waiting for memory');
+  const other = fixture.run('other', { DEV_TEST_SLOTS: '1' });
+  await other.waitFor('admitted');
+  await other.release();
+  assert.doesNotMatch(waiting.output(), /admitted/);
+  setFree(20);
+  await waiting.waitFor('admitted');
+  await waiting.release();
+});
+
+test('asks for less for tests than for a check, and sets as much aside', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  const SETUP = `${fixture.env.SETUP}; memory_remind=60`;
+  const env = { ...fixture.env, DEV_RUN_MEMORY_MB: undefined, SETUP };
+  fixture.setFree(5);
+  const check = fixture.run('check', env);
+  await check.waitFor('5120 MB is available and it needs 6144 MB.');
+  const e2e = fixture.run('e2e', { ...env, KIND: 'e2e' });
+  await e2e.waitFor('admitted');
+  await check.waitFor('needs 10240 MB, as 1 just started.');
+  const second = fixture.run('test', { ...env, KIND: 'test' });
+  await second.waitFor('5120 MB is available and it needs 8192 MB, as 1 just started.');
+  await e2e.release();
+  // A run that is over needs nothing.
+  await second.waitFor('admitted');
+  await second.release();
+  fixture.setFree(6);
+  await check.waitFor('admitted');
+  await check.release();
+});
+
+test('asks for more memory when swap is full', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  fixture.setFree(4.5, 0);
+  const run = fixture.run('tree', { ...fixture.env, DEV_RUN_MEMORY_MB: undefined, KIND: 'test' });
+  await run.waitFor('4608 MB is available and it needs 5120 MB.');
+  fixture.setFree(4.5, 1);
+  await run.waitFor('admitted');
+  await run.release();
+});
+
+test('asks for no more than a quarter of a smaller machine', async (t) => {
+  const fixture = memoryFixture(t, 12);
+  if (!fixture) return;
+  fixture.setFree(3, 0);
+  const run = fixture.run('tree', fixture.env);
+  await run.waitFor('admitted');
+  await run.release();
+});
+
+for (const [name, extra] of [
+  ['on GitHub', { GITHUB_ACTIONS: 'true' }],
+  ['with DEV_RUN_MEMORY_MB=0', { DEV_RUN_MEMORY_MB: '0' }],
+  ['without /proc/meminfo', { SETUP: 'meminfo=/nonexistent' }],
+] as const) {
+  test(`does not look at memory ${name}`, async (t) => {
+    const fixture = memoryFixture(t);
+    if (!fixture) return;
+    fixture.setFree(0);
+    const run = fixture.run('tree', { ...fixture.env, ...extra });
+    await run.waitFor('admitted');
+    assert.doesNotMatch(run.output(), /memory/);
+    await run.release();
+  });
+}
+
+test('rejects a DEV_RUN_MEMORY_MB that is not a number', async (t) => {
+  const fixture = slotFixture(t);
+  if (!fixture) return;
+  const run = fixture.run('tree', { DEV_RUN_MEMORY_MB: '4G' });
+  assert.deepEqual(await run.exited(), [2, null]);
+  assert.match(run.output(), /^DEV_RUN_MEMORY_MB must be a number of megabytes/m);
+});
