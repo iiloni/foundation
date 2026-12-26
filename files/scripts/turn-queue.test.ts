@@ -269,6 +269,26 @@ function memoryFixture(t: TestContext, totalGb = 32) {
   return { ...fixture, meminfo, setFree, env };
 }
 
+// For tests that need the queue to see which slots are held. Linux lists a lock under the process
+// that took it, and in a container leaves it out once that process is gone, as `flock` is here.
+// The queue itself runs on the host, where every lock is listed.
+function heldSlotsFixture(t: TestContext) {
+  const fixture = memoryFixture(t);
+  if (!fixture) return null;
+  const probe = `set -euo pipefail
+exec 9>>"$0"
+flock -n 9
+inode=$(find "$0" -printf %i)
+held=$(</proc/locks)
+if [[ $held == *":$inode "* ]]; then echo listed; else echo unlisted; fi`;
+  const lock = join(fixture.dir, 'probe.lock');
+  if (execFileSync('bash', ['-c', probe, lock], { encoding: 'utf8' }) === 'unlisted\n') {
+    t.skip('requires /proc/locks to list held locks, which it does not in a container');
+    return null;
+  }
+  return fixture;
+}
+
 test('waits for memory outside the queue, and says so once', async (t) => {
   const fixture = memoryFixture(t);
   if (!fixture) return;
@@ -305,7 +325,7 @@ test('reminds while it waits for memory, then gives up', async (t) => {
 });
 
 test('lets only one of several waiting runs start on the same free memory', async (t) => {
-  const fixture = memoryFixture(t);
+  const fixture = heldSlotsFixture(t);
   if (!fixture) return;
   const { setFree, env } = fixture;
   setFree(1);
@@ -351,7 +371,7 @@ test('gives its slot back if the memory went to something else while it queued',
 });
 
 test('asks for less for tests than for a check, and sets as much aside', async (t) => {
-  const fixture = memoryFixture(t);
+  const fixture = heldSlotsFixture(t);
   if (!fixture) return;
   const SETUP = `${fixture.env.SETUP}; memory_remind=60`;
   const env = { ...fixture.env, DEV_RUN_MEMORY_MB: undefined, SETUP };
