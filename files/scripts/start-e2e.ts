@@ -1,0 +1,201 @@
+// Starts this repo's `.github/workflows/e2e.yml` on GitHub and prints the link of the run. Repeats
+// first wait for room there, since GitHub can hold up a merge to run them. Nothing else waits.
+//
+// It works on the repo it is called from, and needs no dependencies.
+import { execFile } from 'node:child_process';
+import { setTimeout } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
+
+/** Jobs that GitHub runs at once, over all of the owner's repos. */
+const PLACES = 40;
+/** Places that repeats leave to others. */
+const KEEP_FREE = 10;
+/** Jobs that one run may have at once. The limit itself is in each repo's `e2e.yml`. */
+const OWN_JOBS = 4;
+const LOOK_EVERY = 5 * 60_000;
+const WAIT_AT_MOST = 60 * 60_000;
+
+/** For each request, so that one that hangs can't hold up the start. */
+const REQUEST_LIMIT = 20_000;
+/** Repos without a push for this long are not asked about, to save requests. */
+const QUIET_AFTER = 60 * 24 * 60 * 60_000;
+
+const HELP = `Starts chosen end-to-end tests on GitHub and prints the link of the run.
+
+  node scripts/start-e2e.ts [--ref <branch>] [-f <input>=<value>]...
+
+  -r, --ref        a pushed branch that has e2e.yml (default: the current one)
+  -f, --raw-field  an input of e2e.yml, passed on as it is
+
+  node scripts/start-e2e.ts -f specs='e2e/a.spec.ts e2e/b.spec.ts'
+  node scripts/start-e2e.ts -f specs=e2e/a.spec.ts -f repeat=20
+
+With a "repeat" above 1 it waits, for ${WAIT_AT_MOST / 60_000} minutes at most, until GitHub has room.
+AGENTS: RUN REPEATS IN THE BACKGROUND, or the wait blocks you.
+The run takes the newest commit that is on GitHub when it starts.`;
+
+export type Run = (command: string, args: string[]) => Promise<string>;
+export type Get = (path: string) => Promise<unknown>;
+type Clock = {
+  now: () => number;
+  sleep: (ms: number) => Promise<unknown>;
+  log: (line: string) => void;
+};
+const realClock: Clock = {
+  now: Date.now,
+  sleep: (ms) => setTimeout(ms),
+  // Only the link goes to stdout.
+  log: (line) => console.error(line),
+};
+
+/** Runs a command, for at most `limit` ms. */
+export const runner =
+  (limit = REQUEST_LIMIT): Run =>
+  async (command, args) => {
+    try {
+      const { stdout } = await promisify(execFile)(command, args, {
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 ** 2,
+        timeout: limit,
+        killSignal: 'SIGKILL',
+        // It has no one to ask for a password.
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' },
+      });
+      return stdout.trim();
+    } catch (error) {
+      const { killed, stderr, message } = error as Error & { killed?: boolean; stderr?: string };
+      const name = `${command} ${args[0]}`;
+      if (killed) throw new Error(`${name} gave no answer within ${limit / 1000} seconds`);
+      throw new Error(`${name} failed: ${stderr?.trim() || message}`);
+    }
+  };
+
+/** Reads from GitHub's API without a process per request: many run at once. */
+export const reader =
+  (token: string, limit = REQUEST_LIMIT, api = 'https://api.github.com'): Get =>
+  async (path) => {
+    const response = await fetch(`${api}/${path}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(limit),
+    });
+    if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+    return response.json();
+  };
+
+/** Jobs that run or wait in the owner's repos. Fails unless every request is answered. */
+export async function countJobs(run: Run, get: Get, now = Date.now()) {
+  const owner = await run('gh', ['repo', 'view', '--json', 'owner', '--jq', '.owner.login']);
+  const fields = ['--no-archived', '--limit', '1000', '--json', 'nameWithOwner,pushedAt'];
+  const repos: { nameWithOwner: string; pushedAt: string }[] = JSON.parse(
+    await run('gh', ['repo', 'list', owner, ...fields]),
+  );
+  const active = repos.filter(({ pushedAt }) => now - Date.parse(pushedAt) < QUIET_AFTER);
+
+  const lists = await Promise.all(
+    active.flatMap(({ nameWithOwner: repo }) =>
+      ['queued', 'in_progress'].map(async (status) => {
+        const path = `repos/${repo}/actions/runs?status=${status}&per_page=100`;
+        const { workflow_runs: runs } = (await get(path)) as { workflow_runs: { id: number }[] };
+        return runs.map(({ id }) => `repos/${repo}/actions/runs/${id}/jobs?per_page=100`);
+      }),
+    ),
+  );
+  // A run that starts between the two requests is in both lists.
+  const jobs = await Promise.all(
+    [...new Set(lists.flat())].map(async (path) => {
+      const answer = (await get(path)) as { jobs: { status: string }[] };
+      return answer.jobs.filter(({ status }) => status !== 'completed').length;
+    }),
+  );
+  return jobs.reduce((sum, count) => sum + count, 0);
+}
+
+/** Returns once repeats may start. A count that fails never stops them. */
+export async function waitForRoom(count: () => Promise<number>, { now, sleep, log }: Clock) {
+  const end = now() + WAIT_AT_MOST;
+  while (true) {
+    let busy: number;
+    try {
+      busy = await count();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : error;
+      log(`Starting without a count of GitHub's jobs: ${reason}.`);
+      return;
+    }
+    if (busy + OWN_JOBS + KEEP_FREE <= PLACES) return;
+    const left = end - now();
+    if (left <= 0) {
+      log(`Still ${busy} jobs on GitHub after ${WAIT_AT_MOST / 60_000} minutes. Starting anyway.`);
+      return;
+    }
+    const pause = Math.min(LOOK_EVERY, left);
+    log(
+      `No room for repeats: ${busy} jobs run or wait on GitHub, and they start at ${PLACES - KEEP_FREE - OWN_JOBS} or fewer. Looking again in ${Math.ceil(pause / 60_000)} min.`,
+    );
+    await sleep(pause);
+  }
+}
+
+/** Fails if GitHub doesn't have the newest commit of the branch here. */
+export async function requirePushed(run: Run, branch: string) {
+  const ref = `refs/heads/${branch}`;
+  const [remote] = (await run('git', ['ls-remote', 'origin', ref])).split(/\s/);
+  if (!remote) throw new Error(`The branch ${branch} is not on GitHub. Push it first.`);
+  const local = await run('git', ['for-each-ref', '--format=%(objectname)', ref]);
+  if (!local || local === remote) return;
+  // Someone else may have pushed since. Then the commit here is still part of what is there.
+  await run('git', ['fetch', '--quiet', 'origin', ref]);
+  const missing = await run('git', ['rev-list', '--count', local, `^${remote}`]);
+  if (missing !== '0') {
+    throw new Error(`The newest commit of ${branch} is not on GitHub. Push it first.`);
+  }
+}
+
+/** Starts the run that `args` asks for and returns its link, if `gh` tells it. */
+export async function start(
+  args: string[],
+  run: Run = runner(),
+  count = async () => countJobs(run, reader(await run('gh', ['auth', 'token']))),
+  clock = realClock,
+) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      ref: { type: 'string', short: 'r' },
+      'raw-field': { type: 'string', short: 'f', multiple: true, default: [] },
+    },
+  });
+  const inputs = values['raw-field'];
+  const bad = inputs.find((input) => !/^[^=]+=/.test(input));
+  if (bad !== undefined) throw new Error(`"${bad}" is not an input such as repeat=20.`);
+  const branch = values.ref ?? (await run('git', ['branch', '--show-current']));
+  if (!branch) throw new Error('No branch is checked out here. Name one with --ref.');
+  await requirePushed(run, branch);
+
+  const repeat = inputs.findLast((input) => input.startsWith('repeat='))?.slice('repeat='.length);
+  if (Number(repeat) > 1) await waitForRoom(count, clock);
+
+  const fields = inputs.flatMap((input) => ['--raw-field', input]);
+  const said = await run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields]);
+  const link = said.match(/https:\S+\/actions\/runs\/\d+/)?.[0];
+  if (!link) {
+    clock.log(`Started. For its link: gh run list --workflow e2e.yml --branch ${branch}`);
+  }
+  return link;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(HELP);
+  } else {
+    try {
+      const link = await start(args);
+      if (link) console.log(link);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : error);
+      process.exitCode = 1;
+    }
+  }
+}
