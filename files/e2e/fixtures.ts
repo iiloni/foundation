@@ -62,11 +62,13 @@ function recoverLoads(page: Page) {
   // One recovery at a time, so one never reloads over another. A drop outside any load
   // while it runs queues one more after it.
   let recovering: { again?: Request } | undefined;
-  // The modules of the page's current document that a network change dropped, with those that
-  // import them: an import that fails names the module it asked for, not the dropped one. A
-  // module's referrer is the module that first imported it.
+  // What the page's current document asked for and lost to a network change, and its modules that
+  // failed for any reason. An import that fails names the module it asked for, not the one that
+  // was lost, and the browser asks only once for a module that several import: its requests
+  // cannot say which imports it breaks. Without another failure, though, it was a lost one.
+  let asked = new WeakSet<Request>();
   const lost = new Set<string>();
-  const importers = new Map<string, string | undefined>();
+  let failures: { url: string; error: string; dropped: boolean }[] = [];
 
   // Chromium can commit its error page *after* goto rejects, interrupting an
   // immediate retry. Wait for it before issuing another navigation. Counted, since the
@@ -99,30 +101,40 @@ function recoverLoads(page: Page) {
       .catch(() => undefined);
     if (!root) return false;
     const failed = root.error.match(/Failed to fetch dynamically imported module: (\S+)/)?.[1];
-    return root.blank || (!!failed && lost.has(failed));
+    if (root.blank || !failed) return root.blank;
+    return lost.has(failed) || (failures.length > 0 && failures.every(({ dropped }) => dropped));
   };
 
   page.on('request', (request) => {
     if (request.frame() !== page.mainFrame()) return;
     if (request.isNavigationRequest()) {
+      asked = new WeakSet();
       lost.clear();
-      importers.clear();
-    } else if (request.resourceType() === 'script')
-      importers.set(request.url(), request.headers().referer);
+      failures = [];
+    }
+    asked.add(request);
+  });
+
+  // A module that is missing or broken on the server. A missing one can come back as a page.
+  page.on('response', (response) => {
+    const request = response.request();
+    if (request.resourceType() !== 'script' || !asked.has(request)) return;
+    const type = response.headers()['content-type'] ?? 'no content type';
+    if (response.status() >= 400 || (response.status() === 200 && !type.includes('javascript')))
+      failures.push({ url: request.url(), error: `${response.status()} ${type}`, dropped: false });
   });
 
   page.on('requestfailed', (request) => {
-    if (
-      request.failure()?.errorText !== 'net::ERR_NETWORK_CHANGED' ||
-      dataRequests.has(request.resourceType()) ||
-      request.frame() !== page.mainFrame()
-    )
-      return;
-
-    for (let url: string | undefined = request.url(); url && !lost.has(url); ) {
-      lost.add(url);
-      url = importers.get(url);
+    if (dataRequests.has(request.resourceType()) || request.frame() !== page.mainFrame()) return;
+    const error = request.failure()?.errorText ?? 'unknown';
+    const dropped = error === 'net::ERR_NETWORK_CHANGED';
+    // The document before this one can still report what it lost.
+    if (asked.has(request)) {
+      if (dropped) lost.add(request.url());
+      if (request.resourceType() === 'script')
+        failures.push({ url: request.url(), error, dropped });
     }
+    if (!dropped) return;
     if (loads.size) {
       for (const load of loads)
         if (request.isNavigationRequest()) load.dropped = 'document';
@@ -149,6 +161,13 @@ function recoverLoads(page: Page) {
       });
   }
 
+  // For a test that then fails on what the page lost.
+  async function report() {
+    if (page.isClosed() || !failures.length) return;
+    const body = failures.map(({ url, error }) => `${error} ${url}`).join('\n');
+    await base.info().attach('modules lost without a reload', { body, contentType: 'text/plain' });
+  }
+
   async function restart(cause: Request) {
     if (cause.isNavigationRequest() && cause.method() !== 'GET') return;
     const started = testLoads;
@@ -163,7 +182,7 @@ function recoverLoads(page: Page) {
       // may first reload by itself, and draw it when that load loses the module too.
       const deadline = Date.now() + SETTLE_MS;
       while (!overtaken() && !(await stranded())) {
-        if (Date.now() > deadline) return;
+        if (Date.now() > deadline) return await report();
         await pause(POLL_MS);
       }
       if (overtaken()) return;
