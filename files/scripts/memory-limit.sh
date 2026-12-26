@@ -36,9 +36,10 @@ run_with_memory_limit() {
     shift
     # The scope stays in the slice it was started from, which may have a limit for all agents
     # together. The default OOMPolicy would end the shell below before it can say what happened.
-    # systemd-run would also replace ${these} in the command.
-    local -a scope=(systemd-run --user --scope --quiet --collect --slice-inherit --expand-environment=no
+    local -a scope=(systemd-run --user --scope --quiet --collect --slice-inherit
         -p Delegate=memory -p OOMPolicy=continue)
+    # Since version 254, systemd-run would also replace ${these} in the command.
+    [[ $(systemd-run --help 2>/dev/null) != *--expand-environment* ]] || scope+=(--expand-environment=no)
     # Stopping what this was started from, as T3 Code does with an agent, stops the run too.
     parent=$(cut -d: -f3 /proc/self/cgroup 2>/dev/null) || parent=''
     parent=${parent%/run} # The group below, for a run started from another.
@@ -102,7 +103,9 @@ explain_app_memory() {
         [[ -n $1 ]] || return 0
         read -r kills reached <<<"$counts"
         read -r kills_before reached_before <<<"$1"
-        [[ $kills != "$kills_before" ]] || return 0
+        # Lower counts are those of a container that is new since.
+        ((kills >= kills_before)) || kills_before=0 reached_before=0
+        ((kills > kills_before)) || return 0
         if [[ $reached == "${reached_before:-0}" ]]; then
             echo "Linux ended processes in the app's container to free memory, but not because of its limit of $app_memory_gb GB: the machine ran out, or another limit was reached. Try again when more memory is free." >&2
             return
@@ -112,7 +115,8 @@ explain_app_memory() {
     fi
     # Perhaps it ended the container's main process, and the container with it. Its counts are gone.
     id=$("${compose[@]}" ps -aq app 2>/dev/null) || return 0
-    [[ $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$id" 2>/dev/null) == 'false true' ]] || return 0
+    # Docker says OOMKilled for any process in it, so its main one has to have been killed too.
+    [[ $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}' "$id" 2>/dev/null) == 'false true 137' ]] || return 0
     echo "The app's container stopped; start it again with ./scripts/dev.sh up." >&2
     echo "Linux ended it to free memory: it reached its limit of $app_memory_gb GB, or the machine ran out. If it was the limit, look for what grew." >&2
 }

@@ -122,7 +122,7 @@ test('does not blame its own limit for what another one ended', (t) => {
 test('leaves what looks like a variable in the command alone', (t) => {
   if (!needsScopes(t)) return;
   const { stdout } = bash(`run_with_memory_limit 64M echo '$HOME' '\${HOME}' 'a$$b'`);
-  assert.equal(stdout, '$HOME ${HOME} a$$b\n');
+  assert.equal(stdout, `$HOME \${HOME} a$$b\n`);
 });
 
 test('Ctrl+C ends the run', async (t) => {
@@ -144,6 +144,17 @@ test('Ctrl+C ends the run', async (t) => {
   const [code, signal] = await closed;
   assert.ok(code === 130 || signal === 'SIGINT');
   assert.equal(output, 'started\n');
+});
+
+test('keeps the limit where systemd-run is too old for an option', (t) => {
+  const { PATH } = stubs(t, {
+    'systemd-run': `case "$*" in *--expand-environment*) exit 1 ;; esac
+[ "$1" = --help ] || echo "asked for a scope"`,
+  });
+  assert.equal(
+    bash('run_with_memory_limit 64M true', { PATH }).stdout,
+    'asked for a scope\n'.repeat(2),
+  );
 });
 
 for (const [name, script, extra] of [
@@ -169,11 +180,14 @@ test('gives Compose limits for the containers, except on GitHub', () => {
 
 // Stands in for `docker compose` and `docker`. The container's counts are in $STATE: how many of its
 // processes were ended, and how often it reached its limit. `run` changes them to $AFTER. "gone" is
-// for a container that stopped, and "unreadable" for one that is still there.
+// for a container that Linux ended, "stopped" for one that someone stopped, and "unreadable" for
+// one that is still there.
 const docker = `case "$*" in
-  *memory.events*) case $(cat "$STATE") in gone|unreadable) exit 1 ;; *) cat "$STATE" ;; esac ;;
+  *memory.events*) case $(cat "$STATE") in gone|stopped|unreadable) exit 1 ;; *) cat "$STATE" ;; esac ;;
   *'ps -aq app') echo id ;;
-  inspect*) [ "$(cat "$STATE")" = gone ] && echo false true || echo true true ;;
+  inspect*) case $(cat "$STATE") in
+    gone) echo false true 137 ;; stopped) echo false true 143 ;; *) echo true true 0 ;;
+  esac ;;
   *) echo "$*"; echo "$AFTER" >"$STATE"; exit "$STATUS" ;;
 esac`;
 
@@ -188,6 +202,9 @@ for (const [name, before, after, status, expected] of [
     137,
     /^Linux ended .* not because of its limit of 10 GB: the machine ran out/,
   ],
+  ['a container that was made anew', '2 1', '0 0', 1, /^$/],
+  ['a process ended in a new container', '2 1', '1 1', 137, /reached its limit of/],
+  ['a container that someone stopped', '2 1', 'stopped', 143, /^$/],
   ['no count from before the run', 'unreadable', '3 1', 137, /^$/],
   ['no count from after the run', '2 1', 'unreadable', 137, /^$/],
   [

@@ -70,7 +70,8 @@ has_run_memory() {
 lock_device() {
     local device
     device=$(findmnt -no MAJ:MIN -T "$1" 2>/dev/null) || return 0
-    [[ $device =~ ([0-9]+):([0-9]+) ]] || return 0
+    # Of several mounted on the same place, the last one is seen.
+    [[ ${device##*$'\n'} =~ ([0-9]+):([0-9]+) ]] || return 0
     printf ' %02x:%02x' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
 }
 
