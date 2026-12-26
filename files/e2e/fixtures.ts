@@ -194,6 +194,8 @@ function recoverLoads(page: Page) {
     const dropped = () => state.dropped;
     loads.add(state);
     let giveUp: number | undefined;
+    // Whether an attempt loaded a document, but not all that it asked for.
+    let partial = false;
     // Outlasting a burst takes none of the test's own time: its limit moves by what that took.
     let extend = (_ms: number) => {};
     try {
@@ -202,8 +204,12 @@ function recoverLoads(page: Page) {
         const seen = errorPages;
         let failure: unknown;
         try {
-          const response = await navigate();
+          let response = await navigate();
+          // Going again to the address of the document that is there only moves to its fragment,
+          // when it has one, and answers null. What that document lost stays lost.
+          if (!response && partial) response = await reload();
           if (!dropped()) return response;
+          if (response) partial = true;
         } catch (error) {
           if (dropped() !== 'document') throw error;
           failure = error;
