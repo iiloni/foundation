@@ -89,7 +89,7 @@ jobs of a full run, and start `ci.yml` on `main` when a merge has waited 5 hours
 
 This repository is public, so the boards and threads it writes to are in a config file kept
 elsewhere. `configSchema` in the tool describes it, and a missing or broken one is an error. To
-install the timer, with the owner's approval:
+install the timer, which also starts whenever the server boots, with the owner's approval:
 
 1. Put `CONFIG=<absolute path of the config>` and `ALERT_THREAD=<thread to tell when it breaks>` in
    `~/.config/foundation/full-runs.env`.

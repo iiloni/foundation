@@ -11,6 +11,8 @@ ExecStart=/usr/bin/node tools/watch-full-runs.ts --config ${CONFIG}
 # Only after a check without errors. full-runs-failed.sh reads it.
 StateDirectory=foundation
 ExecStartPost=/usr/bin/touch %S/foundation/full-runs-ok
+# systemd starts no second one while this runs, so they can't pile up.
 TimeoutStartSec=10min
-MemoryMax=1G
+MemoryMax=512M
+MemorySwapMax=0
 Nice=10
