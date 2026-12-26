@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { type TestContext, test } from 'node:test';
-import { countJobs, type Get, type Run, reader, runner, start, waitForRoom } from './start-e2e.ts';
+import { type Api, countJobs, github, type Run, runner, start, waitForRoom } from './start-e2e.ts';
 
 // No test reaches GitHub: `gh` is always a stand-in, and the remote is a directory.
 
@@ -52,7 +52,7 @@ test('without room, repeats say so in one line and look again every 5 minutes', 
   assert.equal(clock.minutes(), 10);
   assert.equal(looks(), 3);
   assert.equal(clock.lines.length, 2);
-  assert.match(clock.lines[0], /^No room for repeats: 27 or more jobs .* 5 min\.$/);
+  assert.match(clock.lines[0], /^No room for repeats: 27 jobs .* 5 min\.$/);
 });
 
 test('repeats start after an hour without room', async () => {
@@ -73,100 +73,151 @@ const gh: Run = async (_, args) =>
         { nameWithOwner: 'example/other', pushedAt: '2026-01-25T00:00:00Z' },
         { nameWithOwner: 'example/quiet', pushedAt: '2026-01-23T00:00:00Z' },
       ]);
-const answers: Record<string, unknown> = {
-  'repos/example/acme/actions/runs?status=queued&per_page=100': { workflow_runs: [{ id: 1 }] },
+const lists: Record<string, unknown> = {
+  'repos/example/acme/actions/runs?status=queued&per_page=100': {
+    workflow_runs: [{ node_id: 'A' }],
+  },
   'repos/example/acme/actions/runs?status=in_progress&per_page=100': {
-    workflow_runs: [{ id: 1 }, { id: 2 }],
+    workflow_runs: [{ node_id: 'A' }, { node_id: 'B' }],
   },
   'repos/example/other/actions/runs?status=queued&per_page=100': { workflow_runs: [] },
   'repos/example/other/actions/runs?status=in_progress&per_page=100': {
-    workflow_runs: [{ id: 3 }],
+    workflow_runs: [{ node_id: 'C' }],
   },
-  'repos/example/acme/actions/runs/1/jobs?per_page=100': {
-    jobs: [{ status: 'queued' }, { status: 'waiting' }],
-  },
-  'repos/example/acme/actions/runs/2/jobs?per_page=100': {
-    jobs: [{ status: 'completed' }, { status: 'in_progress' }],
-  },
-  'repos/example/other/actions/runs/3/jobs?per_page=100': { jobs: [{ status: 'in_progress' }] },
+};
+const jobsOf = (queued: number, running: number) => ({
+  checkSuite: { queued: { totalCount: queued }, running: { totalCount: running } },
+});
+const jobs: Record<string, unknown> = { A: jobsOf(2, 0), B: jobsOf(1, 3), C: jobsOf(0, 1) };
+const api: Api = {
+  get: async (path) => lists[path],
+  query: async (_, variables) => ({
+    nodes: (variables as { ids: string[] }).ids.map((id) => jobs[id]),
+  }),
 };
 
-test('counts unfinished jobs in every repo in use, and each run once', async () => {
+test('counts jobs in every repo in use, and each run once, with one query', async () => {
   const asked: string[] = [];
-  const get: Get = async (path) => {
-    asked.push(path);
-    return answers[path];
-  };
-  assert.equal(await countJobs(gh, get, now), 4);
-  assert.deepEqual(asked.sort(), Object.keys(answers).sort());
+  const queried: object[] = [];
+  const total = await countJobs(
+    gh,
+    {
+      get: (path) => {
+        asked.push(path);
+        return api.get(path);
+      },
+      query: (query, variables) => {
+        queried.push(variables);
+        return api.query(query, variables);
+      },
+    },
+    now,
+  );
+  assert.equal(total, 7);
+  assert.deepEqual(asked.sort(), Object.keys(lists).sort());
+  assert.deepEqual(queried, [{ ids: ['A', 'B', 'C'] }]);
 });
 
-test('stops asking once there is no room', async () => {
-  let asked = 0;
-  const get: Get = async (path) => {
-    if (path.includes('/jobs')) {
-      asked++;
-      return { jobs: Array.from({ length: 4 }, () => ({ status: 'queued' })) };
-    }
-    const runs = Array.from({ length: 30 }, (_, id) => ({ id }));
-    return { workflow_runs: path.includes('acme') && path.includes('queued') ? runs : [] };
-  };
-  assert.ok((await countJobs(gh, get, now)) > 26);
-  assert.equal(asked, 8);
+test('asks for at most 100 runs in one query, and for none if there are none', async () => {
+  for (const [runs, sizes] of [
+    [0, []],
+    [100, [100]],
+    [201, [100, 100, 1]],
+  ] as const) {
+    const asked: number[] = [];
+    const total = await countJobs(
+      gh,
+      {
+        get: async (path) => ({
+          workflow_runs: Array.from({ length: path.includes('acme') ? runs : 0 }, (_, id) => ({
+            node_id: String(id),
+          })),
+        }),
+        query: async (_, variables) => {
+          const { ids } = variables as { ids: string[] };
+          asked.push(ids.length);
+          return { nodes: ids.map(() => jobsOf(1, 0)) };
+        },
+      },
+      now,
+    );
+    assert.equal(total, runs);
+    assert.deepEqual(asked, sizes);
+  }
 });
 
-test('requests of one kind run side by side', async () => {
+test('the lists are asked for side by side', async () => {
   let open = 0;
   let most = 0;
-  const get: Get = async (path) => {
+  const get: Api['get'] = async (path) => {
     most = Math.max(most, ++open);
     await new Promise(setImmediate);
     open--;
-    return answers[path];
+    return lists[path];
   };
-  await countJobs(gh, get, now);
+  await countJobs(gh, { ...api, get }, now);
   assert.equal(most, 4);
 });
 
 test('repeats start when a count is missing, partial or not understood', async () => {
-  const failures: [Run, Get][] = [
-    [() => Promise.reject(new Error('gh repo failed')), async (path) => answers[path]],
-    [async () => 'not JSON', async (path) => answers[path]],
-    [gh, async () => ({ message: 'something else' })],
-    // Any single request that fails.
-    ...Object.keys(answers).map((lost): [Run, Get] => [
+  const failures: [Run, Api][] = [
+    [() => Promise.reject(new Error('gh repo failed')), api],
+    [async () => 'not JSON', api],
+    [gh, { ...api, get: async () => ({ message: 'something else' }) }],
+    [gh, { ...api, query: () => Promise.reject(new Error('GitHub answered 403')) }],
+    // One run that GitHub has no jobs for.
+    [gh, { ...api, query: async () => ({ nodes: [jobs.A, null, jobs.C] }) }],
+    // Any single list that fails.
+    ...Object.keys(lists).map((lost): [Run, Api] => [
       gh,
-      async (path) => {
-        if (path === lost) throw new Error('GitHub answered 502');
-        return answers[path];
+      {
+        ...api,
+        get: async (path) => {
+          if (path === lost) throw new Error('GitHub answered 502');
+          return lists[path];
+        },
       },
     ]),
   ];
-  for (const [run, get] of failures) {
+  for (const [run, broken] of failures) {
     const clock = fakeClock();
-    await waitForRoom(() => countJobs(run, get, now), clock);
+    await waitForRoom(() => countJobs(run, broken, now), clock);
     assert.equal(clock.minutes(), 0);
     assert.equal(clock.lines.length, 1);
     assert.match(clock.lines[0], /^Starting without a count/);
   }
 });
 
-test('a request that hangs is given up, and repeats start', { timeout: 10_000 }, async (t) => {
-  // Answers all but one: that one gets its headers and half a body.
-  const server = createServer((request, response) => {
-    const answer = JSON.stringify(answers[request.url?.slice(1) ?? '']);
-    if (request.url?.includes('/runs/2/')) response.write(answer.slice(0, 5));
-    else response.end(answer);
-  });
+/** A server in place of GitHub's. */
+async function serve(t: TestContext, listener: RequestListener) {
+  const server = createServer(listener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => {
     server.closeAllConnections();
     server.close();
   });
-  const { port } = server.address() as AddressInfo;
-  const clock = fakeClock();
-  await waitForRoom(() => countJobs(gh, reader('x', 300, `http://127.0.0.1:${port}`), now), clock);
-  assert.match(clock.lines[0], /^Starting without a count.*timeout/);
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+test('a request that hangs is given up, and repeats start', { timeout: 10_000 }, async (t) => {
+  for (const hanging of ['other/actions/runs?status=queued', 'graphql']) {
+    // That one gets its headers and part of a body.
+    const url = await serve(t, (request, response) => {
+      const path = request.url?.slice(1) ?? '';
+      if (path.includes(hanging)) response.write('{"');
+      else response.end(JSON.stringify(lists[path]));
+    });
+    const clock = fakeClock();
+    await waitForRoom(() => countJobs(gh, github('x', 300, url), now), clock);
+    assert.match(clock.lines[0], /^Starting without a count.*timeout/);
+  }
+});
+
+test('a query that GitHub answers with errors has failed', async (t) => {
+  const url = await serve(t, (_, response) => {
+    response.end(JSON.stringify({ data: { nodes: [] }, errors: [{ type: 'RATE_LIMITED' }] }));
+  });
+  await assert.rejects(github('x', 5_000, url).query('', {}), /RATE_LIMITED/);
 });
 
 test('a command that hangs is given up', { timeout: 10_000 }, async () => {
@@ -324,20 +375,14 @@ test('a start refused by the limit of requests says so, and repeats try once mor
 test('asks only for what changed since the last look', async (t) => {
   let changed = 1;
   const statuses: number[] = [];
-  const server = createServer((request, response) => {
+  const url = await serve(t, (request, response) => {
     const etag = `"${changed}"`;
     response.statusCode = request.headers['if-none-match'] === etag ? 304 : 200;
     statuses.push(response.statusCode);
     response.setHeader('etag', etag);
     response.end(response.statusCode === 200 ? JSON.stringify({ changed }) : undefined);
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
-  const { port } = server.address() as AddressInfo;
-  const get = reader('x', 5_000, `http://127.0.0.1:${port}`);
+  const { get } = github('x', 5_000, url);
   assert.deepEqual([await get('a'), await get('a')], [{ changed: 1 }, { changed: 1 }]);
   changed = 2;
   assert.deepEqual(await get('a'), { changed: 2 });

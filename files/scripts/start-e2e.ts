@@ -21,8 +21,8 @@ const REQUEST_LIMIT = 20_000;
 // All agents share GitHub's limit of 5,000 requests an hour, so a look asks for little:
 /** Repos without a push for this long are left out. */
 const QUIET_AFTER = 7 * 24 * 60 * 60_000;
-/** Runs whose jobs are asked for at once. No more are asked for once there is no room. */
-const RUNS_AT_ONCE = 8;
+/** GitHub takes no more IDs than this in one query. */
+const IDS_AT_ONCE = 100;
 /** Jobs beside which repeats may start. */
 const ROOM_AT = PLACES - KEEP_FREE - OWN_JOBS;
 
@@ -43,7 +43,10 @@ AGENTS: RUN REPEATS IN THE BACKGROUND, or the wait blocks you.
 The run takes the newest commit that is on GitHub when it starts.`;
 
 export type Run = (command: string, args: string[]) => Promise<string>;
-export type Get = (path: string) => Promise<unknown>;
+export type Api = {
+  get: (path: string) => Promise<unknown>;
+  query: (query: string, variables: object) => Promise<unknown>;
+};
 type Clock = {
   now: () => number;
   sleep: (ms: number) => Promise<unknown>;
@@ -83,35 +86,59 @@ export const runner =
   };
 
 /**
- * Reads from GitHub's API without a process per request: many run at once. It keeps the answers,
- * as one that has not changed since doesn't count towards GitHub's limit of requests.
+ * GitHub's API without a process per request, as many run at once. It keeps what it reads: an
+ * answer that has not changed since doesn't count towards GitHub's limit of requests.
  */
-export function reader(token: string, limit = REQUEST_LIMIT, api = 'https://api.github.com'): Get {
+export function github(token: string, limit = REQUEST_LIMIT, url = 'https://api.github.com'): Api {
   const kept = new Map<string, { etag: string; answer: unknown }>();
-  return async (path) => {
-    const known = kept.get(path);
-    const response = await fetch(`${api}/${path}`, {
+  const ask = (path: string, headers: Record<string, string>, body?: string) =>
+    fetch(`${url}/${path}`, {
+      method: body ? 'POST' : 'GET',
       headers: {
         authorization: `Bearer ${token}`,
         accept: 'application/vnd.github+json',
-        ...(known && { 'if-none-match': known.etag }),
+        ...headers,
       },
+      body,
       signal: AbortSignal.timeout(limit),
     });
-    if (known && response.status === 304) return known.answer;
-    if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
-    const answer: unknown = await response.json();
-    const etag = response.headers.get('etag');
-    if (etag) kept.set(path, { etag, answer });
-    return answer;
+  return {
+    get: async (path) => {
+      const known = kept.get(path);
+      const response = await ask(path, known ? { 'if-none-match': known.etag } : {});
+      if (known && response.status === 304) return known.answer;
+      if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+      const answer: unknown = await response.json();
+      const etag = response.headers.get('etag');
+      if (etag) kept.set(path, { etag, answer });
+      return answer;
+    },
+    query: async (query, variables) => {
+      const response = await ask('graphql', {}, JSON.stringify({ query, variables }));
+      if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+      // It answers 200 to a query that failed, wholly or in part.
+      const { data, errors } = (await response.json()) as { data: unknown; errors?: unknown[] };
+      if (errors) throw new Error(`GitHub answered ${JSON.stringify(errors).slice(0, 200)}`);
+      return data;
+    },
   };
 }
 
-/**
- * Jobs that run or wait in the owner's repos, or some number above ROOM_AT if there is no room.
- * Fails if any request does.
- */
-export async function countJobs(run: Run, get: Get, now = Date.now()) {
+const JOBS = `query ($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on WorkflowRun {
+      checkSuite {
+        queued: checkRuns(filterBy: { status: QUEUED }) { totalCount }
+        running: checkRuns(filterBy: { status: IN_PROGRESS }) { totalCount }
+      }
+    }
+  }
+}`;
+type Total = { totalCount: number };
+type Jobs = { nodes: { checkSuite: { queued: Total; running: Total } }[] };
+
+/** Jobs that run or wait in the owner's repos. Fails unless all of them are known. */
+export async function countJobs(run: Run, { get, query }: Api, now = Date.now()) {
   const owner = await run('gh', ['repo', 'view', '--json', 'owner', '--jq', '.owner.login']);
   const fields = ['--no-archived', '--limit', '1000', '--json', 'nameWithOwner,pushedAt'];
   const repos: { nameWithOwner: string; pushedAt: string }[] = JSON.parse(
@@ -123,31 +150,31 @@ export async function countJobs(run: Run, get: Get, now = Date.now()) {
     active.flatMap(({ nameWithOwner: repo }) =>
       ['queued', 'in_progress'].map(async (status) => {
         const path = `repos/${repo}/actions/runs?status=${status}&per_page=100`;
-        const { workflow_runs: runs } = (await get(path)) as { workflow_runs: { id: number }[] };
-        return runs.map(({ id }) => `repos/${repo}/actions/runs/${id}/jobs?per_page=100`);
+        const { workflow_runs: runs } = (await get(path)) as {
+          workflow_runs: { node_id: string }[];
+        };
+        return runs.map((entry) => entry.node_id);
       }),
     ),
   );
   // A run that starts between the two requests is in both lists.
-  const paths = [...new Set(lists.flat())];
-  let busy = 0;
-  while (paths.length && busy <= ROOM_AT) {
-    const counts = await Promise.all(
-      paths.splice(0, RUNS_AT_ONCE).map(async (path) => {
-        const { jobs } = (await get(path)) as { jobs: { status: string }[] };
-        return jobs.filter(({ status }) => status !== 'completed').length;
-      }),
-    );
-    busy = counts.reduce((sum, count) => sum + count, busy);
-  }
-  return busy;
+  const ids = [...new Set(lists.flat())];
+  const chunks = Array.from({ length: Math.ceil(ids.length / IDS_AT_ONCE) }, (_, index) =>
+    ids.slice(index * IDS_AT_ONCE, (index + 1) * IDS_AT_ONCE),
+  );
+  const answers = await Promise.all(chunks.map((chunk) => query(JOBS, { ids: chunk })));
+  return answers
+    .flatMap((answer) => (answer as Jobs).nodes)
+    .reduce((sum, { checkSuite: { queued, running } }) => {
+      return sum + queued.totalCount + running.totalCount;
+    }, 0);
 }
 
 function jobCounter(run: Run) {
-  let get: Get | undefined;
+  let api: Api | undefined;
   return async () => {
-    get ??= reader(await run('gh', ['auth', 'token']));
-    return countJobs(run, get);
+    api ??= github(await run('gh', ['auth', 'token']));
+    return countJobs(run, api);
   };
 }
 
@@ -166,14 +193,12 @@ export async function waitForRoom(count: () => Promise<number>, { now, sleep, lo
     if (busy <= ROOM_AT) return;
     const left = end - now();
     if (left <= 0) {
-      log(
-        `Still ${busy} or more jobs on GitHub after ${WAIT_AT_MOST / 60_000} minutes. Starting anyway.`,
-      );
+      log(`Still ${busy} jobs on GitHub after ${WAIT_AT_MOST / 60_000} minutes. Starting anyway.`);
       return;
     }
     const pause = Math.min(LOOK_EVERY, left);
     log(
-      `No room for repeats: ${busy} or more jobs run or wait on GitHub, and they start at ${ROOM_AT} or fewer. Looking again in ${Math.ceil(pause / 60_000)} min.`,
+      `No room for repeats: ${busy} jobs run or wait on GitHub, and they start at ${ROOM_AT} or fewer. Looking again in ${Math.ceil(pause / 60_000)} min.`,
     );
     await sleep(pause);
   }
