@@ -4,6 +4,59 @@
 # repo on the host, Fetch's own implementation included: see docs/turn-queue.md in
 # iiloni/foundation before changing either.
 
+# What a run needs to have available before it starts, in MB: what the largest kind grows by,
+# and a margin. DEV_RUN_MEMORY_MB overrides it, and 0 turns the check off.
+run_memory_mb=4096
+# A smaller machine may never have that much, so a run asks for this share of it at most.
+run_memory_share=4
+# Seconds between looks, between reminders, and until a run gives up.
+memory_poll=5 memory_remind=300 memory_limit=1800
+meminfo=/proc/meminfo
+
+# Whether there is memory for one more run. Sets memory_free, memory_needed and memory_starting.
+# Runs that began within the last minute have yet to grow, so each has its need set aside:
+# otherwise several would start on the same free memory. $1 is the slot this run holds, if any.
+has_run_memory() {
+    local key value total=0 need=${DEV_RUN_MEMORY_MB:-$run_memory_mb}
+    # On GitHub a run has the machine to itself.
+    [[ -r $meminfo && -z ${GITHUB_ACTIONS:-} && $need != 0 ]] || return 0
+    memory_free=
+    while read -r key value _; do
+        case $key in
+            MemTotal:) total=$((value / 1024)) ;;
+            MemAvailable:) memory_free=$((value / 1024)) ;;
+        esac
+    done <"$meminfo"
+    [[ -n $memory_free ]] || return 0
+    ((need <= total / run_memory_share)) || need=$((total / run_memory_share))
+    # /proc/locks tells which slots are held without taking them, which only the gate's holder may.
+    memory_starting=$(find "$turn_dir" -name 'slot-[0-9]*.lock' ! -name "slot-${1:-none}.lock" \
+        -newermt '1 minute ago' -printf ':%i \n' | grep -cFf - /proc/locks) || true
+    memory_needed=$((need * (1 + ${memory_starting:-0})))
+    ((memory_free >= memory_needed))
+}
+
+# Waits until there is memory for a run. Called with nothing held but the checkout's own lock,
+# so other repos' runs pass. memory_waited adds up over the times a run comes back here.
+wait_for_memory() {
+    local state
+    until has_run_memory; do
+        state="$memory_free MB is available and it needs $memory_needed MB"
+        ((memory_starting == 0)) || state+=", as $memory_starting just started"
+        if ((memory_waited >= memory_limit)); then
+            echo "Gave up on $1 after waiting $((memory_waited / 60)) minutes for memory: $state." >&2
+            echo "Stop stacks, emulators or builds nobody needs and try again. DEV_RUN_MEMORY_MB sets how much a run waits for, and 0 turns this off." >&2
+            return 1
+        fi
+        if ((memory_waited >= memory_told)); then
+            echo "Waiting for memory to run $1, for at most $((memory_limit / 60)) minutes: $state."
+            memory_told=$((memory_waited + memory_remind))
+        fi
+        sleep "$memory_poll"
+        memory_waited=$((memory_waited + memory_poll))
+    done
+}
+
 # Tests and builds from several checkouts at once exhaust the machine, so they take turns.
 # Runs on one checkout go one at a time (e2e recreates its app), then each claims a slot in
 # the pool every companion repo shares. Waiters queue on one gate lock, so the earliest takes
@@ -15,6 +68,7 @@ wait_for_turn() {
         return
     fi
     local slots setting turn_dir checkout lock slot status
+    local memory_free memory_needed memory_starting memory_waited=0 memory_told=0
     if [[ -n ${ACME_TEST_SLOTS+x} ]]; then
         slots=$ACME_TEST_SLOTS setting=ACME_TEST_SLOTS
     elif [[ -n ${DEV_TEST_SLOTS+x} ]]; then
@@ -25,6 +79,11 @@ wait_for_turn() {
     fi
     if [[ ! $slots =~ ^[1-9][0-9]*$ ]] || ! [ "$slots" -gt 0 ] 2>/dev/null; then
         echo "$setting must be a positive integer (ACME_TEST_SLOTS takes precedence over DEV_TEST_SLOTS)." >&2
+        return 2
+    fi
+
+    if [[ ! ${DEV_RUN_MEMORY_MB:-0} =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+        echo "DEV_RUN_MEMORY_MB must be a number of megabytes, or 0 to start without looking at memory." >&2
         return 2
     fi
 
@@ -42,6 +101,23 @@ wait_for_turn() {
         flock 8
     fi
 
+    # Memory can go to something else while a run queues, so it looks again once it has a slot.
+    # Only the gate's holder does, one at a time, and it gives both back rather than wait there.
+    while :; do
+        wait_for_memory "$1" || return
+        wait_for_slot "$1" || return
+        if has_run_memory "$slot"; then
+            echo "$1 in $repo_root since $(date +%H:%M)" >"$lock"
+            # Let the next run in line take the head of the queue.
+            exec 7>&-
+            return 0
+        fi
+        exec 9>&- 7>&-
+    done
+}
+
+# Takes the gate and then a free slot, and returns holding both.
+wait_for_slot() {
     exec 7>>"$turn_dir/queue.lock"
     if ! flock -n 7; then
         echo "Queued behind earlier runs for a dev test slot."
@@ -53,9 +129,6 @@ wait_for_turn() {
             lock="$turn_dir/slot-$slot.lock"
             exec 9>>"$lock"
             if flock -n 9; then
-                echo "$1 in $repo_root since $(date +%H:%M)" >"$lock"
-                # Let the next run in line take the head of the queue.
-                exec 7>&-
                 return 0
             else
                 status=$?
