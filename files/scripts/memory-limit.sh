@@ -12,8 +12,9 @@
 # enough for what it no longer uses, too little to fill it for everyone.
 swap_limit=1G
 
-# For what runs on the host.
-e2e_memory=6G
+# For what runs on the host. The browsers of a full e2e with four workers reached 5.1 GB for a
+# moment, and stayed below 3 GB for 95% of the run (FND-24).
+e2e_memory=8G
 android_memory=6G
 
 # For the app's container, where check, test and build run beside the dev server. The development
@@ -35,7 +36,8 @@ run_with_memory_limit() {
     shift
     # The scope stays in the slice it was started from, which may have a limit for all agents
     # together. The default OOMPolicy would end the shell below before it can say what happened.
-    local -a scope=(systemd-run --user --scope --quiet --collect --slice-inherit
+    # systemd-run would also replace ${these} in the command.
+    local -a scope=(systemd-run --user --scope --quiet --collect --slice-inherit --expand-environment=no
         -p Delegate=memory -p OOMPolicy=continue)
     # Stopping what this was started from, as T3 Code does with an agent, stops the run too.
     parent=$(cut -d: -f3 /proc/self/cgroup 2>/dev/null) || parent=''
@@ -69,37 +71,57 @@ run_with_memory_limit() {
         fi
         status=$?
         kills=$(sed -n "s/^oom_kill //p" "$scope/run/memory.events" 2>/dev/null)
-        if [[ ${kills:-0} != 0 ]]; then
+        # How often this limit was reached, and not one around it or inside the run.
+        reached=$(sed -n "s/^oom //p" "$scope/run/memory.events.local" 2>/dev/null)
+        if [[ ${kills:-0} != 0 && $reached == 0 ]]; then
+            echo "Linux ended $kills of the processes of this run to free memory, but not because of its own limit of $limit: the machine ran out, or another limit was reached. Try again when more memory is free." >&2
+        elif [[ ${kills:-0} != 0 ]]; then
             echo "This run reached its limit of $limit of memory, so Linux ended $kills of its processes. Look for what grew; if it really needs more, raise the limit in scripts/memory-limit.sh." >&2
         fi
         exit "$status"
     ' bash "$limit" "$swap_limit" "$@"
 }
 
-# How many processes Linux has ended in the app's container because of its limit.
+# How many processes Linux has ended in the app's container, and how often the container reached
+# its limit. The second tells whether that limit was why. Fails if either cannot be read.
 app_memory_kills() {
-    "${compose[@]}" exec -T app sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events 2>/dev/null
+    local counts
+    # shellcheck disable=SC2016 # Expanded in the container.
+    counts=$("${compose[@]}" exec -T app sh -c 'cd /sys/fs/cgroup &&
+        echo $(sed -n "s/^oom_kill //p" memory.events) $(sed -n "s/^oom //p" memory.events.local)' 2>/dev/null)
+    [[ $counts =~ ^[0-9]+\ [0-9]+$ ]] || return
+    echo "$counts"
 }
 
-# Says so if the container's limit ended something since app_memory_kills gave $1.
+# Says so if Linux ended something in the app's container since app_memory_kills gave $1: 0 for a
+# new container, and nothing if it failed.
 explain_app_memory() {
-    local kills id
-    if kills=$(app_memory_kills); then
-        [[ $kills != "$1" ]] || return 0
-    else
-        # It ended the container's main process, and the container with it.
-        id=$("${compose[@]}" ps -aq app 2>/dev/null) || return 0
-        [[ $(docker inspect -f '{{.State.OOMKilled}}' "$id" 2>/dev/null) == true ]] || return 0
-        echo "The app's container stopped; start it again with ./scripts/dev.sh up." >&2
+    local counts id kills reached kills_before reached_before
+    if counts=$(app_memory_kills); then
+        # Without an earlier count, those may be from before.
+        [[ -n $1 ]] || return 0
+        read -r kills reached <<<"$counts"
+        read -r kills_before reached_before <<<"$1"
+        [[ $kills != "$kills_before" ]] || return 0
+        if [[ $reached == "${reached_before:-0}" ]]; then
+            echo "Linux ended processes in the app's container to free memory, but not because of its limit of $app_memory_gb GB: the machine ran out, or another limit was reached. Try again when more memory is free." >&2
+            return
+        fi
+        echo "The app's container reached its limit of $app_memory_gb GB of memory, so Linux ended processes in it. Look for what grew; if it really needs more, raise the limit in scripts/memory-limit.sh." >&2
+        return
     fi
-    echo "The app's container reached its limit of $app_memory_gb GB of memory, so Linux ended processes in it. Look for what grew; if it really needs more, raise the limit in scripts/memory-limit.sh." >&2
+    # Perhaps it ended the container's main process, and the container with it. Its counts are gone.
+    id=$("${compose[@]}" ps -aq app 2>/dev/null) || return 0
+    [[ $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$id" 2>/dev/null) == 'false true' ]] || return 0
+    echo "The app's container stopped; start it again with ./scripts/dev.sh up." >&2
+    echo "Linux ended it to free memory: it reached its limit of $app_memory_gb GB, or the machine ran out. If it was the limit, look for what grew." >&2
 }
 
 # Runs a command in the app's container, as `docker compose exec -T` with the same arguments,
-# and says so if the container's limit is why it failed.
+# and says so if running out of memory is why it failed.
 run_in_app() {
     local kills status=0
-    kills=$(app_memory_kills) || kills=0
+    kills=$(app_memory_kills) || kills=
     "${compose[@]}" exec -T "$@" || status=$?
     [[ $status == 0 ]] || explain_app_memory "$kills"
     return "$status"

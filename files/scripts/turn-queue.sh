@@ -9,7 +9,9 @@
 # turns the check off.
 run_memory_mb() {
     case $1 in
-        test* | e2e*) echo "${DEV_RUN_MEMORY_MB:-4096}" ;;
+        test*) echo "${DEV_RUN_MEMORY_MB:-4096}" ;;
+        # A full one grew by up to 3.6 GB for 95% of the time, and by 5.6 GB for a moment (FND-24).
+        e2e*) echo "${DEV_RUN_MEMORY_MB:-5120}" ;;
         *) echo "${DEV_RUN_MEMORY_MB:-6144}" ;;
     esac
 }
@@ -26,9 +28,11 @@ meminfo=/proc/meminfo
 
 # Whether there is memory for the run $1. Sets memory_free, memory_needed and memory_starting.
 # Runs that began within memory_settle have yet to grow, so each has its need set aside:
-# otherwise several would start on the same free memory. $2 is the slot this run holds, if any.
+# otherwise several would start on the same free memory. What a run already uses is no longer
+# available either, so less is set aside the older it is, rather than count that twice.
+# $2 is the slot this run holds, if any.
 has_run_memory() {
-    local key value inode path total=0 swap=0 cushion=0 share need held
+    local key value inode began path now total=0 swap=0 cushion=0 share need left held
     need=$(run_memory_mb "$1")
     # On GitHub a run has the machine to itself.
     [[ -r $meminfo && -z ${GITHUB_ACTIONS:-} && $need != 0 ]] || return 0
@@ -47,14 +51,27 @@ has_run_memory() {
     memory_starting=0
     # This tells which slots are held without taking them, which only the gate's holder may.
     held=$(</proc/locks)
-    while read -r inode path; do
-        [[ $held == *":$inode "* ]] || continue
+    printf -v now '%(%s)T' -1
+    while read -r inode began path; do
+        [[ $held == *"$turn_device:$inode "* ]] || continue
+        left=$((began + memory_settle - now))
+        ((left > 0)) || continue
+        ((left < memory_settle)) || left=$memory_settle
         need=$(run_memory_mb "$(<"$path")")
-        memory_needed=$((memory_needed + (need < share ? need : share)))
+        memory_needed=$((memory_needed + (need < share ? need : share) * left / memory_settle))
         memory_starting=$((memory_starting + 1))
     done < <(find "$turn_dir" -name 'slot-[0-9]*.lock' ! -name "slot-${2:-none}.lock" \
-        -newermt "$memory_settle seconds ago" -printf '%i %p\n')
+        -newermt "$memory_settle seconds ago" -printf '%i %Ts %p\n')
     ((memory_free >= memory_needed))
+}
+
+# The device that $1 is on, as /proc/locks names it before an inode: each device numbers its own.
+# On Btrfs, stat gives another one. Prints nothing if it cannot tell, and then the inode has to do.
+lock_device() {
+    local device
+    device=$(findmnt -no MAJ:MIN -T "$1" 2>/dev/null) || return 0
+    [[ $device =~ ([0-9]+):([0-9]+) ]] || return 0
+    printf ' %02x:%02x' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
 }
 
 # Waits until there is memory for a run. Called with nothing held but the checkout's own lock,
@@ -88,7 +105,7 @@ wait_for_turn() {
         echo "flock not found; running $1 without waiting for other worktrees." >&2
         return
     fi
-    local slots setting turn_dir checkout lock slot status
+    local slots setting turn_dir turn_device checkout lock slot status
     local memory_free memory_needed memory_starting memory_waited=0 memory_told=0
     if [[ -n ${ACME_TEST_SLOTS+x} ]]; then
         slots=$ACME_TEST_SLOTS setting=ACME_TEST_SLOTS
@@ -115,6 +132,8 @@ wait_for_turn() {
         return 2
     fi
 
+    turn_device=$(lock_device "$turn_dir")
+
     checkout=$(git -C "$repo_root" rev-parse --absolute-git-dir)
     exec 8>>"$checkout/acme-turn.lock"
     if ! flock -n 8; then
@@ -134,6 +153,8 @@ wait_for_turn() {
             return 0
         fi
         exec 9>&- 7>&-
+        # Say so at once: the last message was about the queue.
+        memory_told=$memory_waited
     done
 }
 
