@@ -15,7 +15,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { describe, type TestContext, test } from 'node:test';
@@ -713,6 +713,14 @@ async function hold(t: TestContext, path: string) {
   };
 }
 
+async function listens(server: Server, port: number) {
+  server.listen(port, '127.0.0.1');
+  return once(server, 'listening').then(
+    () => true,
+    () => false,
+  );
+}
+
 /** Makes the last `start` look like it was `minutes` ago. */
 function startedAgo({ home }: Checkout, minutes: number) {
   const time = new Date(Date.now() - minutes * 60_000);
@@ -903,9 +911,21 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     await until(host.isFree, () => 'the turn is still taken');
   });
 
+  test('waits for the process that keeps the emulator, however slow the host is', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    // Until it runs a program of its own, a new process looks like the shell that started it.
+    const slow = 'setsid() { sleep 1; exec setsid "$@"; }';
+    const { status, output } = await host.run(own, 'start', slow).closed;
+    assert.equal(status, 0, output);
+    await host.run(own, 'stop').closed;
+  });
+
   test('says so when its memory limit ended the emulator', async (t) => {
-    const scope = ['--user', '--scope', '--quiet', '-p', 'OOMPolicy=continue', 'true'];
-    if (spawnSync('systemd-run', scope).status !== 0) {
+    // As the script asks for one: GitHub's runners refuse only --slice-inherit.
+    const probe = ['--user', '--scope', '--quiet', '--slice-inherit', '-p', 'OOMPolicy=continue'];
+    if (spawnSync('systemd-run', [...probe, 'true']).status !== 0) {
       t.skip('requires systemd scopes');
       return;
     }
@@ -997,13 +1017,15 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     const host = emulatorFixture(t);
     if (!host) return;
     writeFileSync(host.at('devices'), 'emulator-5554\toffline\n');
-    // Held by this test, or by something else already.
-    const server = createServer().listen(5557, '127.0.0.1');
+    // The first that is free, as other checkouts may run this test too.
+    const server = createServer();
     t.after(() => server.close());
-    await Promise.race([once(server, 'listening'), once(server, 'error').catch(() => {})]);
+    let held = 5557;
+    while (!(await listens(server, held))) held += 2;
     const own = host.checkout('one');
     const { output } = await host.run(own, 'start').closed;
-    assert.match(output, /--target emulator-55(58|[678]\d)$/m);
+    const port = Number(output.match(/--target emulator-(\d+)$/m)?.[1]);
+    assert.ok(port > 5554 && port !== held - 1, output);
     await host.run(own, 'stop').closed;
   });
 });

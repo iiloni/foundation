@@ -595,6 +595,8 @@ start_emulator() {
         # Whoever waits reads this, and so do later commands here.
         printf '%s emulator in %s since %(%H:%M)T\n' "$!" "$repo_root" -1 >"$turn_dir/fetch-emulator.lock"
         exec 9>&-
+        # For a moment it still looks like this shell, not like what emulator_is_kept knows.
+        until emulator_is_kept || [[ -e $home/ended ]] || ! kill -0 "$!" 2>/dev/null; do sleep 0.05; done
     fi
     wait_for_android || return
     # Such as that it has no memory limit.
