@@ -82,6 +82,9 @@ workflows have to change in the same PR:
 
 Throw's `ci.yml` is the example, and an app's `docs/ci.md` says what runs when.
 
+For releases, a full run has failed as soon as one of its jobs has failed or was cancelled, also while
+the others or the repeats still run. A skipped job alone does not count.
+
 `tools/watch-full-runs.ts` does what a workflow can't: it files a failed run on the app's board, tells
 its orchestrator, reports flakes, and notices runs that are late, stuck or incomplete. On GitHub it
 can do two things, each at most once per commit and with the owner's `gh` sign-in: rerun the failed

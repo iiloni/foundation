@@ -292,6 +292,27 @@ test('a failure that did not repeat is rerun once, and its outcome decides', asy
   }
 });
 
+test('a failed run that still repeats blocks releases, but nothing is decided yet', async () => {
+  const fake = new Fake();
+  const found = repeats('success').jobs.map((job) =>
+    job.name === 'repeat failures' ? { ...job, status: 'in_progress', conclusion: null } : job,
+  );
+  fake.run(1, 1, null, { jobs: found });
+  for (let i = 0; i < 2; i++) assert.deepEqual(await fake.check(), []);
+  assert.deepEqual([fake.posts, fake.messages, fake.tasks.size], [[], [], 0]);
+  const state: AppState = JSON.parse(fake.saved);
+  assert.deepEqual([state.settled, state.reruns, state.incidents], [{}, {}, {}]);
+  const { line } = await statusOf('Acme', config, state, fake.world(state));
+  assert.match(
+    line,
+    /last full run in_progress.*releases blocked by https:\/\/example\.com\/runs\/1/,
+  );
+  // The repeats decide: here nothing failed again.
+  red(fake, 1, 1, 'success');
+  await fake.check();
+  assert.deepEqual(fake.posts, ['actions/runs/1/rerun-failed-jobs']);
+});
+
 test('a rerun that never starts is reported instead of tried again', async () => {
   const fake = new Fake();
   red(fake, 1, 1, 'success');
