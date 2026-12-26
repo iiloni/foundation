@@ -41,10 +41,10 @@ node_options() {
     echo "$heap${heap:+${1:+ }}$1"
 }
 
-# Runs a command on the host with at most $1 of memory (8G), or without a limit where systemd
-# cannot set one.
+# Runs a command on the host with at most $1 of memory (8G), or without a limit where one cannot be
+# set. It says why if the machine has systemd.
 run_with_memory_limit() {
-    local limit=$1 parent
+    local limit=$1 parent error
     shift
     # The scope stays in the slice it was started from, which may have a limit for all agents
     # together. The default OOMPolicy would end the shell below before it can say what happened.
@@ -57,7 +57,11 @@ run_with_memory_limit() {
     parent=${parent%/run} # The group below, for a run started from another.
     parent=${parent##*/}
     [[ $parent != *.scope && $parent != *.service ]] || scope+=(-p "PartOf=${parent//\\/\\\\}") # It unescapes the name.
-    if [[ -n ${GITHUB_ACTIONS:-} ]] || ! "${scope[@]}" true 2>/dev/null; then
+    if [[ -n ${GITHUB_ACTIONS:-} ]] || ! error=$("${scope[@]}" true 2>&1); then
+        if [[ -z ${GITHUB_ACTIONS:-} && -d /run/systemd/system ]] && command -v systemd-run >/dev/null; then
+            error=${error//$'\n'/ }
+            echo "This run has no memory limit, as systemd-run failed: ${error:-it gave no reason}" >&2
+        fi
         "$@"
         return
     fi
@@ -70,16 +74,27 @@ run_with_memory_limit() {
         shift 2
         scope=$(</proc/self/cgroup)
         scope=/sys/fs/cgroup${scope#0::}
-        if {
-            mkdir "$scope/shell" "$scope/run" &&
-                echo "$BASHPID" >"$scope/shell/cgroup.procs" &&
-                echo +memory >"$scope/cgroup.subtree_control" &&
-                echo "$limit" >"$scope/run/memory.max"
-        } 2>/dev/null; then
+        put() { echo "$1" >"$2"; }
+        # Linux refuses this while a process is in the scope itself, and may still count one that
+        # ended there, such as mkdir, for a moment after its parent heard that it did (FND-27).
+        enable_limits() {
+            local try
+            for ((try = 0; try < 100; try++)); do
+                error=$(LC_ALL=C; put +memory "$scope/cgroup.subtree_control" 2>&1) && return
+                [[ $error == *busy ]] || break
+                sleep 0.02
+            done
+            return 1
+        }
+        if error=$(mkdir "$scope/shell" "$scope/run" 2>&1) &&
+            error=$(put "$$" "$scope/shell/cgroup.procs" 2>&1) &&
+            enable_limits &&
+            error=$(put "$limit" "$scope/run/memory.max" 2>&1); then
             # Missing where Linux does not count swap.
             { echo "$swap_limit" >"$scope/run/memory.swap.max"; } 2>/dev/null
             (echo "$BASHPID" >"$scope/run/cgroup.procs" && exec "$@")
         else
+            echo "This run has no memory limit, as Linux refused to set one: ${error##*$'\''\n'\''}" >&2
             "$@"
         fi
         status=$?
