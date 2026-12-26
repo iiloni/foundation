@@ -30,3 +30,30 @@ own implementation, so what follows is a contract: change it only in every repo 
 - **Slots:** a quarter of the logical CPUs, up to four, on a host with at least 12 logical CPUs and
   24 GiB of RAM; one otherwise. `DEV_TEST_SLOTS` overrides it for every repo, and `<APP>_TEST_SLOTS`
   for one.
+
+## Turns with the emulator
+
+Only one Android emulator runs on a host at a time, whichever repo starts it. In the web apps,
+`./scripts/android-device.sh start` starts one for the checkout and prints its serial, and `stop`
+ends it and deletes its virtual device. `start` again gives the running one more time. Fetch's `e2e`
+starts its own. Nobody starts one in another way on a shared host.
+
+- **Files:** `fetch-emulator-queue.lock` is the line and `fetch-emulator.lock` the turn, in the
+  queue's directory and held with `flock`. Whoever has the turn writes `<pid> <what> in <checkout>
+  since <HH:MM>` in its file.
+- **Order:** the checkout's own lock, then the line, then the turn. The first in line gives up the
+  line once it has the turn, and keeps the turn until its emulator has ended.
+- **An emulator without a turn,** such as one that Fetch kept or that someone started by hand, also
+  has to go first. Nobody waits for that with the turn. The web apps leave the line then too, as only
+  Fetch's own runs end one that Fetch kept.
+- **Memory:** the web apps wait for 7 GB, for at most half an hour, holding neither the line nor the
+  turn. They limit the emulator to 8 GB (`memory-limit.sh`). It grows for as long as it is used, so a
+  long session can reach that. The next `start` or `stop` then says so.
+- **How long to wait:** `start` gives up after an hour without a turn.
+- **A forgotten emulator** of a web app ends by itself: half an hour after the last `start` if anyone
+  waits for a turn, and an hour after it in any case. While someone waits, `start` gives no more time,
+  so nobody waits longer than half an hour for it. It also ends when its checkout is removed, and with
+  the agent that started it. The process that holds the turn sees to all of this, and is no part of
+  the shell that ran `start`.
+- **Not counted:** the runs and builds that wait for memory do not set any aside for a web app's
+  emulator that has yet to grow. They see what it uses by then.

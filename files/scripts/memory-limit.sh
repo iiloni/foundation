@@ -16,6 +16,9 @@ swap_limit=1G
 # moment, and stayed below 3 GB for 95% of the run (FND-24).
 e2e_memory=8G
 android_memory=6G
+# An emulator without a window grows for as long as it is used: from 3.6 GB at first to 5.9 GB after
+# opening an app and swiping in it 24 times (FND-19). At that rate this is enough for about 40.
+emulator_memory=8G
 
 # For the app's container, where check, test and build run beside the dev server. The development
 # Compose file reads these and sets no limit without them, as on GitHub. Postgres and Electric get

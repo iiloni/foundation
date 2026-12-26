@@ -12,6 +12,8 @@ run_memory_mb() {
         test*) echo "${DEV_RUN_MEMORY_MB:-4096}" ;;
         # A full one grew by up to 3.6 GB for 95% of the time, and by 5.6 GB for a moment (FND-24).
         e2e*) echo "${DEV_RUN_MEMORY_MB:-5120}" ;;
+        # It held 3.6 GB once it had started and 5.9 GB after using an app 24 times (FND-19).
+        *emulator) echo "${DEV_RUN_MEMORY_MB:-7168}" ;;
         *) echo "${DEV_RUN_MEMORY_MB:-6144}" ;;
     esac
 }
@@ -96,6 +98,21 @@ wait_for_memory() {
     done
 }
 
+# Sets turn_dir, creating it if needed, and turn_device.
+find_turns() {
+    if [[ ! ${DEV_RUN_MEMORY_MB:-0} =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+        echo "DEV_RUN_MEMORY_MB must be a number of megabytes, or 0 to start without looking at memory." >&2
+        return 2
+    fi
+    turn_dir=${DEV_TURN_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/dev-turn-slots-$(id -u)}
+    mkdir -p -m 700 "$turn_dir" || return
+    if [[ ! -O $turn_dir ]]; then
+        echo "$turn_dir belongs to another user; set DEV_TURN_DIR to a directory of your own." >&2
+        return 2
+    fi
+    turn_device=$(lock_device "$turn_dir")
+}
+
 # Tests and builds from several checkouts at once exhaust the machine, so they take turns.
 # Runs on one checkout go one at a time (e2e recreates its app), then each claims a slot in
 # the pool every companion repo shares. Waiters queue on one gate lock, so the earliest takes
@@ -121,19 +138,7 @@ wait_for_turn() {
         return 2
     fi
 
-    if [[ ! ${DEV_RUN_MEMORY_MB:-0} =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
-        echo "DEV_RUN_MEMORY_MB must be a number of megabytes, or 0 to start without looking at memory." >&2
-        return 2
-    fi
-
-    turn_dir=${DEV_TURN_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/dev-turn-slots-$(id -u)}
-    mkdir -p -m 700 "$turn_dir"
-    if [[ ! -O $turn_dir ]]; then
-        echo "$turn_dir belongs to another user; set DEV_TURN_DIR to a directory of your own." >&2
-        return 2
-    fi
-
-    turn_device=$(lock_device "$turn_dir")
+    find_turns || return
 
     checkout=$(git -C "$repo_root" rev-parse --absolute-git-dir)
     exec 8>>"$checkout/acme-turn.lock"
