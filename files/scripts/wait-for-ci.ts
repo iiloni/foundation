@@ -17,13 +17,19 @@ const runsSchema = z.object({
       event: z.string(),
       status: z.string(),
       conclusion: z.string().nullable(),
+      run_attempt: z.number().int().positive(),
       html_url: z.url(),
     }),
   ),
 });
 const jobsSchema = z.object({
   jobs: z.array(
-    z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable() }),
+    z.object({
+      name: z.string(),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+      run_attempt: z.number().int().positive(),
+    }),
   ),
 });
 type ReadJobs = (runId: number) => Promise<unknown>;
@@ -65,7 +71,27 @@ export async function passedCi(
   return null;
 }
 
-/** A queued duplicate must not silently retry a failed suite. Reruns remain explicit. */
+/**
+ * Whether an unfinished run can only fail, which can be long before it ends: failures are repeated
+ * in the same run. Any job counts, since a required one may only report the others' results. A
+ * cancelled job counts too. A skipped one does not, just as it does not fail a finished run: what
+ * made GitHub skip it counts if it failed, and otherwise the scope left it out.
+ */
+async function alreadyFailed(run: { id: number; run_attempt: number }, readJobs: ReadJobs) {
+  const { jobs } = jobsSchema.parse(await readJobs(run.id));
+  return jobs.some(
+    (job) =>
+      // A rerun also lists the failures that it repeats, under the earlier attempt.
+      job.run_attempt === run.run_attempt &&
+      job.status === 'completed' &&
+      !['success', 'skipped'].includes(job.conclusion ?? ''),
+  );
+}
+
+/**
+ * A queued duplicate must not silently retry a failed suite. Reruns remain explicit. No other run
+ * can still be going here: the workflow's concurrency group runs one at a time for each commit.
+ */
 export async function ciToReuse(
   sha: string,
   input: unknown,
@@ -92,15 +118,10 @@ export async function ciToReuse(
   return null;
 }
 
-const fullRunsSchema = z.object({
-  workflow_runs: z.array(
-    runsSchema.shape.workflow_runs.element.extend({ run_attempt: z.number().int().positive() }),
-  ),
-});
-
 /**
  * The full runs on `main` that failed, whatever started them, until that commit or a later one
- * passes in full. A failed run that is being repeated still counts as failed.
+ * passes in full. A failed run that is being repeated still counts as failed, and so does one that
+ * has not ended yet but in which a job failed.
  */
 export async function standingFailures(
   input: unknown,
@@ -108,7 +129,7 @@ export async function standingFailures(
   compare: Compare,
   required: readonly string[] = requiredJobs,
 ) {
-  const runs = fullRunsSchema
+  const runs = runsSchema
     .parse(input)
     .workflow_runs.filter(
       (run) =>
@@ -145,8 +166,10 @@ export async function standingFailures(
   const standing: typeof runs = [];
   const commits = new Set<string>();
   for (const run of runs) {
-    const failed = run.status === 'completed' ? run.conclusion !== 'success' : run.run_attempt > 1;
-    if (!failed || commits.has(run.head_sha) || !(await onMain(run))) continue;
+    const green = run.status === 'completed' && run.conclusion === 'success';
+    if (green || commits.has(run.head_sha) || !(await onMain(run))) continue;
+    const first = run.status !== 'completed' && run.run_attempt === 1;
+    if (first && !(await alreadyFailed(run, readJobs))) continue;
     commits.add(run.head_sha);
     if (!(await passedSince(run.head_sha))) standing.push(run);
   }
@@ -189,13 +212,33 @@ export async function waitForCi(
   const startedAt = now();
   const deadline = startedAt + (options.timeoutMs ?? 30 * 60_000);
   let requested = false;
+  let nextLook = startedAt;
   while (now() < deadline) {
     const input = await options.runs();
     const passed = await passedCi(sha, input, options.jobs);
     if (passed) return passed;
     const runs = matchingRuns(sha, input);
-    const finished = runs.length > 0 && runs.every((run) => run.status === 'completed');
-    // Wait for active runs and never mask a failed suite with PR evidence.
+    const active = runs.filter((run) => run.status !== 'completed');
+    const finished = runs.length > 0 && !active.length;
+    // Wait for active runs, as long as one of them can still pass. Asking about that once a
+    // minute is enough, since every look is a request.
+    if (active.length && now() >= nextLook) {
+      nextLook = now() + 60_000;
+      let hopeless = true;
+      try {
+        for (const run of active) hopeless &&= await alreadyFailed(run, options.jobs);
+      } catch (error) {
+        // This only tells of a failure sooner. A pass still needs the run to end and be read.
+        hopeless = false;
+        console.log(`Could not read the jobs of a running CI run. Still waiting. ${error}`);
+      }
+      if (hopeless) {
+        throw new Error(
+          `CI did not pass for ${sha}. Fix it, or rerun CI once this run has ended: ${active[0].html_url}`,
+        );
+      }
+    }
+    // Never mask a failed suite with PR evidence.
     const failed = runs.find((run) => run.conclusion !== 'success');
     if (finished && failed) {
       throw new Error(`CI did not pass for ${sha}. Fix or rerun CI: ${failed.html_url}`);
@@ -279,7 +322,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           const found = await read(
             `actions/workflows/ci.yml/runs?event=${event}&created=%3E%3D${since}&per_page=100`,
           );
-          const runs = found.flatMap((page) => fullRunsSchema.parse(page).workflow_runs);
+          const runs = found.flatMap((page) => runsSchema.parse(page).workflow_runs);
           const { total_count } = z.object({ total_count: z.number() }).parse(found[0]);
           if (runs.length < total_count) throw new Error(`GitHub left out some ${event} runs.`);
           return runs;

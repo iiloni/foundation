@@ -15,13 +15,28 @@ const run = {
   event: 'push',
   status: 'completed',
   conclusion: 'success',
+  run_attempt: 1,
   html_url: 'https://github.com/example/acme/actions/runs/1',
 };
 const jobs = ['check', 'android build', 'e2e (desktop)', 'e2e (android)'].map((name) => ({
   name,
   status: 'completed',
   conclusion: 'success',
+  run_attempt: 1,
 }));
+const going = { status: 'in_progress', conclusion: null };
+/** The jobs of a run, where those named have not simply passed. */
+const jobsWith = (results: Record<string, string | null>, attempt = 1) =>
+  Object.entries({
+    ...Object.fromEntries(jobs.map(({ name }) => [name, 'success'])),
+    ...results,
+  }).map(([name, conclusion]) => ({
+    name,
+    status: conclusion ? 'completed' : 'in_progress',
+    conclusion,
+    run_attempt: attempt,
+  }));
+const repeating = jobsWith({ 'e2e (desktop)': 'failure', 'repeat failures': null });
 
 test('a release waits for CI to appear and finish, then reuses all four successful jobs', async () => {
   let time = 0;
@@ -44,7 +59,8 @@ test('a release waits for CI to appear and finish, then reuses all four successf
   });
   assert.equal(url, run.html_url);
   assert.equal(calls, 4);
-  assert.equal(inspected, 1);
+  // Once while it ran, and once for the pass.
+  assert.equal(inspected, 2);
 });
 
 test('other commits, branches, events and workflows cannot satisfy release CI', async () => {
@@ -222,9 +238,7 @@ test('CI that never finishes times out without starting replacement checks', asy
   await assert.rejects(
     waitForCi(sha, {
       runs: async () => ({ workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] }),
-      jobs: async () => {
-        assert.fail('Running CI must not be reused');
-      },
+      jobs: async () => ({ jobs }),
       now: () => time,
       sleep: async (ms) => {
         time += ms;
@@ -255,7 +269,7 @@ test('a green summary without verifiable PR evidence dispatches full CI only onc
   const release = { ...run, id: 3, event: 'workflow_dispatch', head_branch: 'v1.0.0' };
   const reused = [
     ...jobs.map((job) => ({ ...job, conclusion: 'skipped' })),
-    { name: 'validation', status: 'completed', conclusion: 'success' },
+    { ...jobs[0], name: 'validation' },
   ];
   let dispatched = 0;
   const input = { workflow_runs: [pr, run] };
@@ -352,7 +366,7 @@ test('a merge that was only checked is no full pass, and its failure no failed f
   const checked = [
     jobs[0],
     ...jobs.slice(1).map((job) => ({ ...job, conclusion: 'skipped' })),
-    { name: 'validation', status: 'completed', conclusion: 'success' },
+    { ...jobs[0], name: 'validation' },
   ];
   assert.equal(
     await passedCi(sha, { workflow_runs: [run] }, async () => ({ jobs: checked })),
@@ -384,7 +398,6 @@ test('a failed full run stands until its commit or a later one passes, whatever 
     }
     // Neither a green run that tested nothing nor one still going clears it.
     assert.deepEqual(await standing([failed, full(12, 6)], async () => ({ jobs: [] })), [10]);
-    const going = { status: 'in_progress', conclusion: null };
     assert.deepEqual(await standing([failed, full(12, 6, going)]), [10]);
   }
   assert.deepEqual(await standing([full(8, 4), full(10, 5)]), []);
@@ -402,6 +415,176 @@ test('every end but success is a failed full run, also while it is being repeate
   }
   // The rerun passed. A scheduled run on the same commit had stopped in between.
   assert.deepEqual(await standing([full(10, 5, { run_attempt: 2 }), full(12, 5, red)]), []);
+});
+
+test('a full run has failed as soon as one of its jobs has, while the others still run', async () => {
+  const unfinished = full(10, 5, going);
+  const read = (found: object[]) => async () => ({ jobs: found });
+  assert.deepEqual(await standing([unfinished], read(repeating)), [10]);
+  // Whatever its status is while nothing runs, and for a manual run too.
+  for (const more of [{ status: 'queued' }, { event: 'workflow_dispatch' }]) {
+    assert.deepEqual(await standing([{ ...unfinished, ...more }], read(repeating)), [10]);
+  }
+  for (const conclusion of ['failure', 'cancelled', 'timed_out', 'startup_failure']) {
+    const found = jobsWith({ check: conclusion, 'e2e (desktop)': null });
+    assert.deepEqual(await standing([unfinished], read(found)), [10], conclusion);
+  }
+  // The required job only reports a failed shard once the other shards are done.
+  const shard = jobsWith({ 'e2e desktop (1/3)': 'failure', 'e2e desktop (2/3)': null }).filter(
+    (job) => job.name !== 'e2e (desktop)',
+  );
+  assert.deepEqual(await standing([unfinished], read(shard)), [10]);
+
+  // Nothing failed so far. A skipped job does not fail a finished run either.
+  for (const found of [
+    [],
+    jobs,
+    jobsWith({ check: null, 'android build': null, 'e2e (desktop)': null, 'e2e (android)': null }),
+    jobsWith({ 'e2e (desktop)': null }),
+    jobsWith({ 'android build': 'skipped', validation: null }),
+  ]) {
+    assert.deepEqual(await standing([unfinished], read(found)), []);
+  }
+  await assert.rejects(standing([unfinished], async () => ({})));
+  await assert.rejects(standing([unfinished], async () => Promise.reject(new Error('offline'))));
+});
+
+test('a later full pass clears a failed run that still repeats, and an older one does not', async () => {
+  const read = async (id: number) => ({ jobs: id === 10 ? repeating : jobs });
+  const unfinished = full(10, 5, going);
+  assert.deepEqual(await standing([unfinished, full(12, 6)], read), []);
+  assert.deepEqual(await standing([unfinished, full(8, 4)], read), [10]);
+  // The failure behind a newer run that is fine so far still counts.
+  assert.deepEqual(await standing([full(12, 6, going), unfinished], read), [10]);
+});
+
+test('jobs are read only of unfinished runs that can add a failure', async () => {
+  const seen: number[] = [];
+  const read = async (id: number) => {
+    seen.push(id);
+    return { jobs };
+  };
+  await standing(
+    [
+      full(16, 6, going),
+      full(14, 5, { ...going, run_attempt: 2 }),
+      full(12, 5, going),
+      full(10, 4, red),
+      full(9, 'a', { ...going, event: 'workflow_dispatch' }),
+      full(8, 3, { ...going, event: 'push' }),
+    ],
+    read,
+  );
+  assert.deepEqual(seen, [16]);
+});
+
+test('a release hears of its failed run while the rest of it still runs', async () => {
+  for (const found of [
+    repeating,
+    jobsWith({ check: 'failure', 'e2e (desktop)': null }),
+    jobsWith({ check: 'cancelled', 'e2e (desktop)': null }),
+  ]) {
+    await assert.rejects(
+      waitForCi(sha, {
+        runs: async () => ({ workflow_runs: [{ ...run, ...going }] }),
+        jobs: async () => ({ jobs: found }),
+        verifyPr: async () => assert.fail('A failure must not be masked'),
+        start: async () => assert.fail('No automatic retries'),
+        sleep: async () => assert.fail('There is nothing to wait for'),
+      }),
+      new RegExp(`CI did not pass .*${run.html_url}`),
+    );
+  }
+});
+
+test('a release keeps waiting while a newer run, or a rerun, can still pass', async () => {
+  const newer = { ...run, id: 2, event: 'workflow_dispatch', html_url: 'https://example.com/2' };
+  const rerun = { ...run, run_attempt: 2 };
+  const before = jobsWith({ 'e2e (desktop)': 'failure' });
+  const skipped = jobsWith({ 'android build': 'skipped', check: null });
+  const cases: [string, object[], object, Record<number, object[]>][] = [
+    ['newer run', [{ ...run, ...going }], newer, { 1: repeating, 2: jobs }],
+    ['newer run, failed one done', [{ ...run, ...red }], newer, { 1: before, 2: jobs }],
+    ['rerun', [], rerun, { 1: [...before, ...jobsWith({}, 2)] }],
+    ['skipped job', [], run, { 1: skipped }],
+  ];
+  for (const [name, others, last, found] of cases) {
+    let time = 0;
+    const url = await waitForCi(sha, {
+      runs: async () => ({
+        workflow_runs: [...others, time < 90_000 ? { ...last, ...going } : last],
+      }),
+      jobs: async (id) => ({ jobs: time < 90_000 ? found[id] : jobs }),
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      },
+    });
+    assert.equal(url, (last as typeof run).html_url, name);
+  }
+  // Once that one has failed as well, nothing is left to wait for.
+  const again = [...before, ...jobsWith({ 'e2e (desktop)': 'failure', validation: null }, 2)];
+  for (const [workflow_runs, found] of [
+    [[{ ...rerun, ...going }], again],
+    [
+      [
+        { ...run, ...going },
+        { ...newer, ...going },
+      ],
+      repeating,
+    ],
+  ]) {
+    await assert.rejects(
+      waitForCi(sha, {
+        runs: async () => ({ workflow_runs }),
+        jobs: async () => ({ jobs: found }),
+        sleep: async () => assert.fail('There is nothing to wait for'),
+      }),
+      /CI did not pass/,
+    );
+  }
+});
+
+test('a waiting release reads the jobs of a running run once a minute at most', async () => {
+  let time = 0;
+  let reads = 0;
+  await assert.rejects(
+    waitForCi(sha, {
+      runs: async () => ({ workflow_runs: [{ ...run, ...going }] }),
+      jobs: async () => {
+        reads++;
+        return { jobs: time < 100_000 ? jobsWith({ check: null }) : repeating };
+      },
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      },
+    }),
+    /CI did not pass/,
+  );
+  assert.deepEqual([time, reads], [120_000, 3]);
+});
+
+test('a look at a running run that GitHub does not answer neither ends nor passes a release', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  let time = 0;
+  const options = {
+    jobs: async () => {
+      if (time < 90_000) throw new Error('HTTP 502');
+      return { jobs };
+    },
+    now: () => time,
+    sleep: async (ms: number) => {
+      time += ms;
+    },
+  };
+  const runs = async () => ({ workflow_runs: [time < 90_000 ? { ...run, ...going } : run] });
+  assert.equal(await waitForCi(sha, { ...options, runs }), run.html_url);
+  assert.match(log.mock.calls[0].arguments[0], /HTTP 502/);
+  time = 0;
+  const unfinished = async () => ({ workflow_runs: [{ ...run, ...going }] });
+  const waiting = waitForCi(sha, { ...options, runs: unfinished, timeoutMs: 80_000 });
+  await assert.rejects(waiting, /Timed out/);
 });
 
 test('runs elsewhere do not block releases, and missing answers never clear a failure', async () => {
@@ -463,7 +646,7 @@ test('stable and preview verify the tagged squash against full or scoped PR jobs
     merge_commit_sha: commit,
   };
   const approval = { ...run, id: 2, event: 'pull_request', head_sha: head };
-  const passed = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
+  const passed = (name: string) => ({ ...jobs[0], name });
   // The CLI reads paginated exact-commit results, then individual PR endpoints.
   writeFileSync(
     join(cwd, 'gh'),
@@ -541,7 +724,7 @@ test('with a scheduled full run, a release takes no partial PR pass and stops wh
   const tagged = git('rev-parse', 'HEAD');
   const tree = git('rev-parse', 'HEAD^{tree}');
   const [head, merge] = ['b'.repeat(40), 'c'.repeat(40)];
-  const passed = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
+  const passed = (name: string) => ({ ...jobs[0], name });
   const file = (name: string, content: unknown) =>
     writeFileSync(join(cwd, name), JSON.stringify(content));
   file('pr.json', [
@@ -569,6 +752,7 @@ case "$*" in
   *commits/*/pulls) cat pr.json ;;
   *"runs?event=pull_request"*) cat approval.json ;;
   *runs/2/jobs*) cat jobs.json ;;
+  *runs/9/jobs*) echo '[{"jobs":${JSON.stringify(repeating)}}]' ;;
   *compare/${'d'.repeat(40)}...${tagged}*) echo '{"status":"behind"}' ;;
   *compare/${parent}...${tagged}*) echo '{"status":"ahead"}' ;;
   *dispatches*) echo 'Requested full CI' >&2; exit 1 ;;
@@ -621,6 +805,9 @@ esac
   const blocked = release();
   assert.equal(blocked.status, 1);
   assert.match(blocked.output, /nothing older can be released/);
+  // So does one that still repeats its failures, by the attempt that GitHub's answer gives.
+  scheduled({ ...failure, ...going, head_sha: 'd'.repeat(40) });
+  assert.match(release().output, /nothing older can be released/);
   // GitHub said there are more runs than it listed.
   file('scheduled.json', [{ total_count: 3, workflow_runs: [] }]);
   assert.match(release().output, /GitHub left out some schedule runs/);
