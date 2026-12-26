@@ -96,3 +96,55 @@ test('the opt-in passes what ran before approval and can never stand in for appr
   assert.equal(gate({ ...approved, BEFORE_APPROVAL: 'true' }).status, 1);
   assert.equal(gate({ ...waiting, EVENT_NAME: 'push' }).status, 1);
 });
+
+const merged = {
+  EVENT_NAME: 'push',
+  SCOPE: 'merged',
+  E2E_REQUESTED: 'false',
+  REUSE_RESULT: 'success',
+  RUN_CHECKS: 'true',
+  CHECK_RESULT: 'success',
+  NATIVE_RESULT: 'skipped',
+  DESKTOP_RESULT: 'skipped',
+  ANDROID_RESULT: 'skipped',
+};
+
+test('a merge that is only checked passes on its checks, and says it is no full pass', () => {
+  assert.deepEqual(gate(merged), {
+    status: 0,
+    output:
+      'Checks passed (not a full pass: the rest waits for the scheduled run on main) for the tested commit.',
+  });
+  for (const value of ['failure', 'cancelled', 'skipped', '']) {
+    assert.equal(gate({ ...merged, CHECK_RESULT: value }).status, 1);
+    assert.equal(gate({ ...merged, REUSE_RESULT: value }).status, 1);
+  }
+  assert.equal(gate({ ...merged, RUN_CHECKS: '' }).status, 1);
+  assert.equal(gate({ ...merged, E2E_REQUESTED: 'true' }).status, 1);
+  for (const EVENT_NAME of ['pull_request', 'schedule', 'workflow_dispatch', 'merge_group']) {
+    const approval = { MERGE_APPROVED: 'true', PR_APPROVED_NOW: 'true' };
+    assert.equal(gate({ ...merged, ...approval, EVENT_NAME }).status, 1, EVENT_NAME);
+  }
+});
+
+test('a scheduled run needs every job, or an earlier full pass of its commit', () => {
+  const scheduled = {
+    ...approved,
+    EVENT_NAME: 'schedule',
+    EVENT_ACTION: '',
+    MERGE_APPROVED: 'false',
+  };
+  assert.equal(gate(scheduled).status, 0);
+  for (const job of ['CHECK_RESULT', 'NATIVE_RESULT', 'DESKTOP_RESULT', 'ANDROID_RESULT']) {
+    for (const value of ['failure', 'cancelled', 'skipped', '']) {
+      assert.equal(gate({ ...scheduled, [job]: value }).status, 1, `${job}=${value}`);
+    }
+  }
+  for (const SCOPE of ['web', 'server', 'specs', 'native', 'docs', '']) {
+    assert.equal(gate({ ...scheduled, SCOPE }).status, 1, SCOPE);
+  }
+  const reused = { ...scheduled, RUN_CHECKS: 'false', CHECK_RESULT: 'skipped' };
+  assert.equal(gate(reused).status, 0);
+  assert.equal(gate({ ...reused, REUSE_RESULT: 'failure' }).status, 1);
+  assert.equal(gate({ ...reused, PR_CI_SOURCE: '12' }).status, 1);
+});

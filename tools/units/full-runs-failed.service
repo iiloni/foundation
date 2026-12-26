@@ -1,0 +1,11 @@
+[Unit]
+Description=Say that the scheduled full runs on main are not being looked after
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/foundation/full-runs.env
+ExecStart=/usr/bin/bash %h/Development/personal/foundation/tools/units/full-runs-failed.sh
+TimeoutStartSec=2min
+MemoryMax=512M
+MemorySwapMax=0
+Nice=10
