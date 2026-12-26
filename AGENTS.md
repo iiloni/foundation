@@ -28,6 +28,10 @@ belongs here.
   unset, as it is here, so run those in an app whose server tests set it. The Java under `files/apps/web/android` is not compiled here: run the
   Android unit tests in an app that takes it. The CSS is linted but not built here: compare the built
   CSS of each app that takes it, before and after.
+- `pnpm test:e2e` tests `files/e2e/fixtures.ts` in Chromium, on desktop and Android. `pnpm check` leaves
+  it out, but CI always runs it: run it when you change the fixture or its tests. They are in
+  `tests/e2e/`, not beside the fixture, so that no app runs them too, and open the small static page in
+  `tests/e2e/app/`. Install the browser with `pnpm exec playwright install --only-shell chromium`.
 - Work on a branch in a worktree and open a draft PR. Merge only once the owner approves. The one
   exception is a fix for a test flake that meets the conditions in the orchestrators' playbook
   ("Shared Code"): it never touches the scripts that decide what a PR must pass, weakens a test or
