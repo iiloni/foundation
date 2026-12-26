@@ -72,18 +72,21 @@ android_select_device() {
     wanted_name=${wanted// /_}
     # A whole address must not also match a longer one, which is another device's.
     [[ ! $wanted =~ ^[0-9]+(\.[0-9]+){3}$ ]] || wanted+=:
+    # Nor may a whole port match a longer one. No serial contains the character added here.
+    [[ ! $wanted =~ ^(\[[^]]*\]|[^:]*):[0-9]+$ ]] || wanted+='|'
     while IFS='|' read -r serial state model name product; do
         models[$serial]=$model
         states[$serial]=$state
         if [[ $state != device ]]; then
             waiting+=("$serial")
-        # An emulator reached over the network has an address for a serial.
-        elif [[ $serial == emulator-* || ${model,,} == *android_sdk* || $product == *sdk_* || $name == emu* || $name == generic* ]]; then
+        # An emulator reached over the network has an address for a serial. Genymotion calls its
+        # devices vbox86, and Cuttlefish vsoc_ and the architecture.
+        elif [[ $serial == emulator-* || ${model,,} == *android_sdk* || $product == *sdk_* || $name == emu* || $name == generic* || $name == vbox86* || $name == vsoc_* ]]; then
             emulators+=("$serial")
         else
             physical+=("$serial")
         fi
-        if [[ ${serial,,} == "$wanted"* || ${model,,} == *"$wanted_name"* || ${name,,} == *"$wanted_name"* ]]; then
+        if [[ "${serial,,}|" == "$wanted"* || ${model,,} == *"$wanted_name"* || ${name,,} == *"$wanted_name"* ]]; then
             if [[ $state == device ]]; then matches+=("$serial"); else waiting_matches+=("$serial"); fi
         fi
     done < <(awk '/^List of devices/ { listed = 1; next }
@@ -163,6 +166,11 @@ android_select_device() {
 # serial, but one with an older image only by the name of its virtual device.
 android_cap_target() {
     local listed name
+    # Its native-run ends a serial at the first space.
+    if [[ $ANDROID_SERIAL == *' '* ]]; then
+        echo "Live reload can't use $ANDROID_SERIAL, because its serial has a space in it. Use --static." >&2
+        return 1
+    fi
     if [[ $ANDROID_SERIAL != emulator-* ]]; then
         printf '%s\n' "$ANDROID_SERIAL"
         return 0
@@ -200,29 +208,35 @@ android_forward_port() {
     echo "Forwarding port $1 through adb until the device disconnects."
 }
 
-# Prints where the device keeps the dev app's APK, or fails when it has none or can't be asked.
+# Prints where the device keeps the dev app's APK. Returns 1 when it has none, and 2 when it
+# can't be asked.
 android_installed_apk() {
-    local path
-    path=$(adb shell pm path org.iloni.acme.dev 2>/dev/null) || return
-    path=${path%$'\r'}
-    [[ $path == package:* ]] || return
-    printf '%s\n' "${path#package:}"
+    local answer
+    # pm fails without a word when there is no app, and adb fails when there is no connection.
+    answer=$(adb shell "pm path org.iloni.acme.dev; echo asked" 2>/dev/null) || return 2
+    answer=${answer//$'\r'/}
+    [[ $answer == *asked ]] || return 2
+    [[ $answer == package:* ]] || return 1
+    answer=${answer%%$'\n'*}
+    printf '%s\n' "${answer#package:}"
 }
 
-# Whether the dev app on the device is exactly this APK. Fails when that can't be told.
+# Whether the dev app on the device is exactly this APK. Returns 1 when there is no app, 2 when
+# that can't be told, and 3 when it is another version.
 android_has_apk() {
     local path built installed
     path=$(android_installed_apk) || return
     # Both macOS and Android have cksum. It prints a checksum and the size.
-    built=$(cksum "$1" | awk '{ print $1, $2 }') || return
-    installed=$(adb shell cksum "$path" 2>/dev/null | awk '{ print $1, $2 }') || return
-    [[ -n $built && $installed == "$built" ]]
+    built=$(cksum "$1" | awk '{ print $1, $2 }') || return 2
+    installed=$(adb shell cksum "$path" 2>/dev/null | awk '{ print $1, $2 }') || return 2
+    [[ -n $built && -n $installed ]] || return 2
+    [[ $installed == "$built" ]] || return 3
 }
 
 # Installs an APK over the app that is there, keeping its data. `cap run` sends the whole APK
 # each time, and uninstalls an app it cannot replace, along with its unsynced changes.
 android_install() {
-    local apk=$1 fast=--fastdeploy help output status=0
+    local apk=$1 fast=--fastdeploy help output status=0 found=0
     # Fast deploy sends only what differs from the APK on the device. platform-tools 37.0.3
     # takes it only under a new name, and says a later version will drop it.
     help=$(adb help 2>&1) || true
@@ -241,11 +255,17 @@ android_install() {
     status=0
     adb install -r -t "$apk" || status=$?
     ((status != 0)) || return 0
-    if android_installed_apk >/dev/null; then
-        echo "The new version was NOT installed. The old version is still on the device, and its data is kept." >&2
-    else
-        echo "The app was NOT installed." >&2
-    fi
+    # The first install may have worked, if only the connection dropped before it was confirmed.
+    android_has_apk "$apk" || found=$?
+    case "$found" in
+        0)
+            echo "The new version is on the device after all." >&2
+            return 0
+            ;;
+        1) echo "The app was NOT installed." >&2 ;;
+        3) echo "The new version was NOT installed. The old version is still on the device, and its data is kept." >&2 ;;
+        *) echo "Could not tell whether the new version was installed. Reconnect the device and run this again." >&2 ;;
+    esac
     return "$status"
 }
 
