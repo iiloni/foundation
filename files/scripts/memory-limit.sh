@@ -36,29 +36,44 @@ run_with_memory_limit() {
     # The scope stays in the slice it was started from, which may have a limit for all agents
     # together. The default OOMPolicy would end the shell below before it can say what happened.
     local -a scope=(systemd-run --user --scope --quiet --collect --slice-inherit
-        -p "MemoryMax=$limit" -p "MemorySwapMax=$swap_limit" -p OOMPolicy=continue)
+        -p Delegate=memory -p OOMPolicy=continue)
     # Stopping what this was started from, as T3 Code does with an agent, stops the run too.
     parent=$(cut -d: -f3 /proc/self/cgroup 2>/dev/null) || parent=''
+    parent=${parent%/run} # The group below, for a run started from another.
     parent=${parent##*/}
     [[ $parent != *.scope && $parent != *.service ]] || scope+=(-p "PartOf=$parent")
     if [[ -n ${GITHUB_ACTIONS:-} ]] || ! "${scope[@]}" true 2>/dev/null; then
         "$@"
         return
     fi
-    # Only a process inside can read the count, as the scope goes when its last process ends.
+    # Only a process inside can read the count, as the scope goes when its last process ends. But
+    # Linux may end any process under the limit, not just the one that grew. So the limit is on a
+    # group for the command alone, beside the one that this shell moves to.
     # shellcheck disable=SC2016 # Expanded by the inner shell.
     "${scope[@]}" bash -c '
-        limit=$1
-        shift
-        "$@"
+        limit=$1 swap_limit=$2
+        shift 2
+        scope=$(</proc/self/cgroup)
+        scope=/sys/fs/cgroup${scope#0::}
+        if {
+            mkdir "$scope/shell" "$scope/run" &&
+                echo "$BASHPID" >"$scope/shell/cgroup.procs" &&
+                echo +memory >"$scope/cgroup.subtree_control" &&
+                echo "$limit" >"$scope/run/memory.max"
+        } 2>/dev/null; then
+            # Missing where Linux does not count swap.
+            { echo "$swap_limit" >"$scope/run/memory.swap.max"; } 2>/dev/null
+            (echo "$BASHPID" >"$scope/run/cgroup.procs" && exec "$@")
+        else
+            "$@"
+        fi
         status=$?
-        group=$(</proc/self/cgroup)
-        kills=$(sed -n "s/^oom_kill //p" "/sys/fs/cgroup${group#0::}/memory.events" 2>/dev/null)
+        kills=$(sed -n "s/^oom_kill //p" "$scope/run/memory.events" 2>/dev/null)
         if [[ ${kills:-0} != 0 ]]; then
             echo "This run reached its limit of $limit of memory, so Linux ended $kills of its processes. Look for what grew; if it really needs more, raise the limit in scripts/memory-limit.sh." >&2
         fi
         exit "$status"
-    ' bash "$limit" "$@"
+    ' bash "$limit" "$swap_limit" "$@"
 }
 
 # How many processes Linux has ended in the app's container because of its limit.

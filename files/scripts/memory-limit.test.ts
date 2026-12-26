@@ -9,7 +9,7 @@ import { type TestContext, test } from 'node:test';
 const library = join(import.meta.dirname, 'memory-limit.sh');
 // `tail` keeps the last line in memory, and this one is 256 MB long: more than the limit below,
 // and harmless should the limit not work.
-const runaway = "bash -c 'head -c 256M /dev/zero | tail -n 1 >/dev/null'";
+const [line, keep] = ['head -c 256M /dev/zero', 'tail -n 1 >/dev/null'];
 const setup = 'set -euo pipefail; source "$0"; swap_limit=0;';
 
 function environment(extra: Record<string, string> = {}) {
@@ -65,16 +65,33 @@ test('runs in a scope with the limit, in the slice it was started from', (t) => 
   assert.deepEqual(rest, ['kept', 'two', 'words']);
   const own = readFileSync('/proc/self/cgroup', 'utf8').trim().replace('0::', '');
   assert.notEqual(group, own);
-  assert.equal(group.replace(/[^/]*$/, ''), own.replace(/[^/]*$/, ''));
+  // The limit is on a group inside the scope, for the command alone.
+  assert.match(group, /\.scope\/run$/);
+  assert.equal(group.replace(/[^/]*\/run$/, ''), own.replace(/[^/]*(\/run)?$/, ''));
   assert.equal(stderr, '');
   assert.equal(status, 7);
 });
 
 test('ends a run that grows past its limit, and says why', (t) => {
   if (!needsScopes(t)) return;
-  const { stderr, status } = bash(`run_with_memory_limit 64M ${runaway}`);
+  // Only `tail` is under the limit, so Linux has nothing else to end.
+  const { stderr, status } = bash(`${line} | run_with_memory_limit 64M ${keep}`);
   assert.equal(status, 137);
   assert.match(stderr, /reached its limit of 64M of memory, so Linux ended 1 of its processes/);
+});
+
+test('says why whichever processes of the run Linux ends', (t) => {
+  if (!needsScopes(t)) return;
+  // Linux often ends a second process before it has the memory of the first back. Any of these may
+  // be it, so the count varies.
+  for (let i = 0; i < 5; i++) {
+    const { stderr, status } = bash(`run_with_memory_limit 64M bash -c '${line} | ${keep}'`);
+    assert.equal(status, 137);
+    assert.match(
+      stderr,
+      /reached its limit of 64M of memory, so Linux ended [1-4] of its processes/,
+    );
+  }
 });
 
 test('Ctrl+C ends the run', async (t) => {
