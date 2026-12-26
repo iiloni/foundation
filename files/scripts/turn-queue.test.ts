@@ -324,6 +324,59 @@ test('reminds while it waits for memory, then gives up', async (t) => {
   assert.doesNotMatch(run.output(), /admitted/);
 });
 
+// Makes the slot's holder look like it started `seconds` ago.
+function startedAgo(fixture: Fixture, slot: number, seconds: number) {
+  const time = new Date(Date.now() - seconds * 1000);
+  utimesSync(join(fixture.slots, `slot-${slot}.lock`), time, time);
+}
+
+test('sets less aside for a run the older it is', async (t) => {
+  const fixture = heldSlotsFixture(t);
+  if (!fixture) return;
+  const env = { ...fixture.env, SETUP: `${fixture.env.SETUP}; memory_remind=5` };
+  fixture.setFree(20);
+  const holder = fixture.run('holder', env);
+  await holder.waitFor('admitted');
+  fixture.setFree(1);
+  startedAgo(fixture, 1, 90);
+  const waiting = fixture.run('tree', env);
+  // Half of its 4096 MB, or a little less by the time the other looks.
+  await waiting.waitFor(', as 1 just started.');
+  const needed = Number(waiting.output().match(/it needs (\d+) MB, as 1/)?.[1]);
+  assert.ok(needed <= 6144 && needed > 5600, `asked for ${needed} MB`);
+  // The clock of a run that seems to start later must not raise it above the whole need.
+  startedAgo(fixture, 1, -600);
+  await waiting.waitFor('it needs 8192 MB, as 1 just started.');
+  startedAgo(fixture, 1, 181);
+  await waiting.waitFor('it needs 4096 MB.');
+  fixture.setFree(5);
+  await waiting.waitFor('admitted');
+  await waiting.release();
+  await holder.release();
+});
+
+test('does not take a lock on another device for a held slot', async (t) => {
+  const fixture = heldSlotsFixture(t);
+  if (!fixture) return;
+  const { env } = fixture;
+  fixture.setFree(20);
+  const holder = fixture.run('holder', env);
+  await holder.waitFor('admitted');
+  fixture.setFree(5);
+  // With the device of another file system, the holder's lock is one that only shares its inode.
+  const elsewhere = `${env.SETUP}; lock_device() { printf ' ff:ff'; }`;
+  const other = fixture.run('other', { ...env, SETUP: elsewhere });
+  await other.waitFor('admitted');
+  await other.release();
+  // Where the device is unknown, the inode alone has to do.
+  const unknown = `${env.SETUP}; lock_device() { :; }`;
+  const waiting = fixture.run('unknown', { ...env, SETUP: unknown });
+  await waiting.waitFor(', as 1 just started.');
+  await holder.release();
+  await waiting.waitFor('admitted');
+  await waiting.release();
+});
+
 test('lets only one of several waiting runs start on the same free memory', async (t) => {
   const fixture = heldSlotsFixture(t);
   if (!fixture) return;
@@ -341,8 +394,7 @@ test('lets only one of several waiting runs start on the same free memory', asyn
   const second = runs.find((run) => run !== first);
   assert.ok(second);
   // After three minutes the first has grown, so what is still available is really free.
-  const earlier = new Date(Date.now() - 181_000);
-  utimesSync(join(fixture.slots, 'slot-1.lock'), earlier, earlier);
+  startedAgo(fixture, 1, 181);
   await second.waitFor('admitted');
   await first.release();
   await second.release();
@@ -353,14 +405,17 @@ test('gives its slot back if the memory went to something else while it queued',
   if (!fixture) return;
   const { setFree } = fixture;
   const env = { ...fixture.env, DEV_TEST_SLOTS: '1' };
-  setFree(20);
-  const holder = fixture.run('holder', env);
-  await holder.waitFor('admitted');
-  const waiting = fixture.run('tree', env);
-  await waiting.waitFor('Waiting for a free dev test slot');
   setFree(2);
-  await holder.release();
+  const holder = fixture.run('holder', { ...env, DEV_RUN_MEMORY_MB: '0' });
+  await holder.waitFor('admitted');
+  // It has said that it waits for memory once, and would not again for a long time.
+  const waiting = fixture.run('tree', { ...env, SETUP: `memory_remind=1000000; ${env.SETUP}` });
   await waiting.waitFor('Waiting for memory');
+  setFree(20);
+  await waiting.waitFor('Waiting for a free dev test slot');
+  setFree(3);
+  await holder.release();
+  await waiting.waitFor('3072 MB is available and it needs 4096 MB.');
   const other = fixture.run('other', { DEV_TEST_SLOTS: '1' });
   await other.waitFor('admitted');
   await other.release();
@@ -380,9 +435,13 @@ test('asks for less for tests than for a check, and sets as much aside', async (
   await check.waitFor('5120 MB is available and it needs 6144 MB.');
   const e2e = fixture.run('e2e', { ...env, KIND: 'e2e' });
   await e2e.waitFor('admitted');
-  await check.waitFor('needs 10240 MB, as 1 just started.');
+  await check.waitFor(', as 1 just started.');
+  const asked = (run: Run) => Number(run.output().match(/needs (\d+) MB, as 1/)?.[1]);
+  // Less what the seconds since took off.
+  assert.ok(asked(check) > 10800 && asked(check) <= 11264, `asked for ${asked(check)} MB`);
   const second = fixture.run('test', { ...env, KIND: 'test' });
-  await second.waitFor('5120 MB is available and it needs 8192 MB, as 1 just started.');
+  await second.waitFor(', as 1 just started.');
+  assert.ok(asked(second) > 8800 && asked(second) <= 9216, `asked for ${asked(second)} MB`);
   await e2e.release();
   // A run that is over needs nothing.
   await second.waitFor('admitted');
