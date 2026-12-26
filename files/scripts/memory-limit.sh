@@ -19,10 +19,10 @@ android_memory=6G
 
 # For the app's container, where check, test and build run beside the dev server. The development
 # Compose file reads these and sets no limit without them, as on GitHub. Postgres and Electric get
-# this much each, about six times what they were seen to use: ending a database is worse than
-# ending a run.
+# this much each, over three times the most that either was seen to use (Postgres, 1.2 GB in a full
+# check): ending a database is worse than ending a run.
 app_memory_gb=10
-database_memory_gb=2
+database_memory_gb=4
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
     # Compose's swap limit is for memory and swap together.
     export ACME_APP_MEMORY=${app_memory_gb}g ACME_APP_MEMORY_SWAP=$((app_memory_gb + 1))g
