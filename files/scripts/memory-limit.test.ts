@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -189,25 +198,65 @@ test('keeps the limit where systemd-run is too old for an option', (t) => {
     'systemd-run': `case "$*" in *--expand-environment*) exit 1 ;; esac
 [ "$1" = --help ] || echo "asked for a scope"`,
   });
-  assert.equal(
-    bash('run_with_memory_limit 64M true', { PATH }).stdout,
-    'asked for a scope\n'.repeat(2),
-  );
+  // The first one, which tries whether it works, is not shown.
+  const { stdout, stderr } = bash('run_with_memory_limit 64M true', { PATH });
+  assert.deepEqual([stdout, stderr], ['asked for a scope\n', '']);
 });
 
-for (const [name, script, extra] of [
-  ['where systemd-run fails', 'exit 1', {}],
-  ['on GitHub', 'echo "asked for a scope"', { GITHUB_ACTIONS: 'true' }],
+// Linux may count a process that just ended for a moment longer, and refuses the limit until then.
+// These leave one that is still there, which it refuses in the same way.
+for (const [name, seconds, limited] of [
+  ['waits until Linux lets it set the limit', 0.3, true],
+  ['runs without a limit, and says why, where Linux refuses one', 15, false],
 ] as const) {
-  test(`runs without a limit ${name}`, (t) => {
-    const { PATH } = stubs(t, { 'systemd-run': script });
-    const run = bash(`VALUE=kept run_with_memory_limit 64M sh -c 'echo "$VALUE"; exit 7'`, {
-      ...extra,
-      PATH,
+  test(name, (t) => {
+    if (!needsScopes(t)) return;
+    const { PATH } = stubs(t, {
+      mkdir: `sleep ${seconds} >/dev/null 2>&1 &\nPATH=\${PATH#*:} exec mkdir "$@"`,
     });
-    assert.deepEqual([run.stdout, run.stderr, run.status], ['kept\n', '', 7]);
+    const run = bash(
+      `run_with_memory_limit 64M bash -c '
+        group=$(</proc/self/cgroup)
+        cat "/sys/fs/cgroup\${group#0::}/memory.max" 2>/dev/null
+        exit 7
+      '`,
+      { PATH },
+    );
+    assert.equal(run.stdout === `${64 * 1024 ** 2}\n`, limited);
+    assert.match(
+      run.stderr,
+      limited ? /^$/ : /^This run has no memory limit, as Linux refused .* busy\n$/,
+    );
+    assert.equal(run.status, 7);
   });
 }
+
+const withoutLimit = `VALUE=kept run_with_memory_limit 64M sh -c 'echo "$VALUE"; exit 7'`;
+
+test('runs without a limit where systemd-run fails, and says why if systemd is there', (t) => {
+  const { PATH } = stubs(t, { 'systemd-run': 'printf "no bus\\nat all\\n" >&2; exit 1' });
+  const run = bash(withoutLimit, { PATH });
+  const said = 'This run has no memory limit, as systemd-run failed: no bus at all\n';
+  const expected = existsSync('/run/systemd/system') ? said : '';
+  assert.deepEqual([run.stdout, run.stderr, run.status], ['kept\n', expected, 7]);
+});
+
+test('runs without a limit on GitHub, and says nothing', (t) => {
+  const { PATH } = stubs(t, { 'systemd-run': 'echo "asked for a scope"' });
+  const run = bash(withoutLimit, { GITHUB_ACTIONS: 'true', PATH });
+  assert.deepEqual([run.stdout, run.stderr, run.status], ['kept\n', '', 7]);
+});
+
+test('runs without a limit where there is no systemd-run, and says nothing', (t) => {
+  const { dir } = stubs(t, {});
+  const PATH = join(dir, 'bin');
+  for (const name of ['bash', 'sh', 'cut', 'getconf']) {
+    const path = spawnSync('sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
+    symlinkSync(path, join(PATH, name));
+  }
+  const run = bash(withoutLimit, { PATH });
+  assert.deepEqual([run.stdout, run.stderr, run.status], ['kept\n', '', 7]);
+});
 
 test('gives Compose limits for the containers, except on GitHub', () => {
   const names = ['APP_MEMORY', 'APP_MEMORY_SWAP', 'DATABASE_MEMORY', 'DATABASE_MEMORY_SWAP'];
