@@ -28,3 +28,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      # The runner image already has the libraries Chromium links against.
+      - run: pnpm exec playwright install --only-shell chromium
+      - run: pnpm test:e2e

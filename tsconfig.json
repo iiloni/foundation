@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2023",
-    "lib": ["ES2023", "DOM"],
+    "lib": ["ES2023", "ES2024.Promise", "DOM"],
     "module": "NodeNext",
     "strict": true,
     "noEmit": true,
@@ -10,5 +10,5 @@
     "types": ["node"],
     "rootDirs": ["files/scripts", "stubs/scripts"]
   },
-  "include": ["files/scripts", "files/e2e", "stubs", "tests", "tools"]
+  "include": ["files/scripts", "files/e2e", "stubs", "tests", "tools", "playwright.config.ts"]
 }
