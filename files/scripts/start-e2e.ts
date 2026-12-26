@@ -18,8 +18,13 @@ const WAIT_AT_MOST = 60 * 60_000;
 
 /** For each request, so that one that hangs can't hold up the start. */
 const REQUEST_LIMIT = 20_000;
-/** Repos without a push for this long are not asked about, to save requests. */
-const QUIET_AFTER = 60 * 24 * 60 * 60_000;
+// All agents share GitHub's limit of 5,000 requests an hour, so a look asks for little:
+/** Repos without a push for this long are left out. */
+const QUIET_AFTER = 7 * 24 * 60 * 60_000;
+/** Runs whose jobs are asked for at once. No more are asked for once there is no room. */
+const RUNS_AT_ONCE = 8;
+/** Jobs beside which repeats may start. */
+const ROOM_AT = PLACES - KEEP_FREE - OWN_JOBS;
 
 const HELP = `Starts chosen end-to-end tests on GitHub and prints the link of the run.
 
@@ -32,6 +37,8 @@ const HELP = `Starts chosen end-to-end tests on GitHub and prints the link of th
   node scripts/start-e2e.ts -f specs=e2e/a.spec.ts -f repeat=20
 
 With a "repeat" above 1 it waits, for ${WAIT_AT_MOST / 60_000} minutes at most, until GitHub has room.
+If GitHub refuses the start because all agents together have asked too much, repeats try once
+more when that limit resets, up to an hour later. Anything else fails at once.
 AGENTS: RUN REPEATS IN THE BACKGROUND, or the wait blocks you.
 The run takes the newest commit that is on GitHub when it starts.`;
 
@@ -64,10 +71,14 @@ export const runner =
       });
       return stdout.trim();
     } catch (error) {
-      const { killed, stderr, message } = error as Error & { killed?: boolean; stderr?: string };
+      const { killed, stdout, stderr, message } = error as Error & {
+        killed?: boolean;
+        stdout?: string;
+        stderr?: string;
+      };
       const name = `${command} ${args[0]}`;
       if (killed) throw new Error(`${name} gave no answer within ${limit / 1000} seconds`);
-      throw new Error(`${name} failed: ${stderr?.trim() || message}`);
+      throw new Error(`${name} failed: ${stderr?.trim() || message}`, { cause: stdout });
     }
   };
 
@@ -96,7 +107,10 @@ export function reader(token: string, limit = REQUEST_LIMIT, api = 'https://api.
   };
 }
 
-/** Jobs that run or wait in the owner's repos. Fails unless every request is answered. */
+/**
+ * Jobs that run or wait in the owner's repos, or some number above ROOM_AT if there is no room.
+ * Fails if any request does.
+ */
 export async function countJobs(run: Run, get: Get, now = Date.now()) {
   const owner = await run('gh', ['repo', 'view', '--json', 'owner', '--jq', '.owner.login']);
   const fields = ['--no-archived', '--limit', '1000', '--json', 'nameWithOwner,pushedAt'];
@@ -115,13 +129,18 @@ export async function countJobs(run: Run, get: Get, now = Date.now()) {
     ),
   );
   // A run that starts between the two requests is in both lists.
-  const jobs = await Promise.all(
-    [...new Set(lists.flat())].map(async (path) => {
-      const answer = (await get(path)) as { jobs: { status: string }[] };
-      return answer.jobs.filter(({ status }) => status !== 'completed').length;
-    }),
-  );
-  return jobs.reduce((sum, count) => sum + count, 0);
+  const paths = [...new Set(lists.flat())];
+  let busy = 0;
+  while (paths.length && busy <= ROOM_AT) {
+    const counts = await Promise.all(
+      paths.splice(0, RUNS_AT_ONCE).map(async (path) => {
+        const { jobs } = (await get(path)) as { jobs: { status: string }[] };
+        return jobs.filter(({ status }) => status !== 'completed').length;
+      }),
+    );
+    busy = counts.reduce((sum, count) => sum + count, busy);
+  }
+  return busy;
 }
 
 function jobCounter(run: Run) {
@@ -133,11 +152,8 @@ function jobCounter(run: Run) {
 }
 
 /** Returns once repeats may start. A count that fails never stops them. */
-export async function waitForRoom(
-  count: () => Promise<number>,
-  { now, sleep, log }: Clock,
-  end = now() + WAIT_AT_MOST,
-) {
+export async function waitForRoom(count: () => Promise<number>, { now, sleep, log }: Clock) {
+  const end = now() + WAIT_AT_MOST;
   while (true) {
     let busy: number;
     try {
@@ -147,39 +163,30 @@ export async function waitForRoom(
       log(`Starting without a count of GitHub's jobs: ${reason}.`);
       return;
     }
-    if (busy + OWN_JOBS + KEEP_FREE <= PLACES) return;
+    if (busy <= ROOM_AT) return;
     const left = end - now();
     if (left <= 0) {
-      log(`Still ${busy} jobs on GitHub after ${WAIT_AT_MOST / 60_000} minutes. Starting anyway.`);
+      log(
+        `Still ${busy} or more jobs on GitHub after ${WAIT_AT_MOST / 60_000} minutes. Starting anyway.`,
+      );
       return;
     }
     const pause = Math.min(LOOK_EVERY, left);
     log(
-      `No room for repeats: ${busy} jobs run or wait on GitHub, and they start at ${PLACES - KEEP_FREE - OWN_JOBS} or fewer. Looking again in ${Math.ceil(pause / 60_000)} min.`,
+      `No room for repeats: ${busy} or more jobs run or wait on GitHub, and they start at ${ROOM_AT} or fewer. Looking again in ${Math.ceil(pause / 60_000)} min.`,
     );
     await sleep(pause);
   }
 }
 
-/** Asks again while GitHub refuses only because all agents together have asked too much. */
-async function retryWhenLimited(
-  ask: () => Promise<string>,
-  { now, sleep, log }: Clock,
-  end: number,
-) {
-  while (true) {
-    try {
-      return await ask();
-    } catch (error) {
-      const left = end - now();
-      if (left <= 0 || !/rate limit/i.test(String(error))) throw error;
-      const pause = Math.min(LOOK_EVERY, left);
-      log(
-        `GitHub's limit of requests is used up. Trying again in ${Math.ceil(pause / 60_000)} min.`,
-      );
-      await sleep(pause);
-    }
-  }
+/** When GitHub takes requests again, by its answer to one like the one it refused. */
+async function limitResets(run: Run) {
+  const workflow = 'repos/{owner}/{repo}/actions/workflows/e2e.yml';
+  const answer = await run('gh', ['api', '--include', workflow]).catch((error) => error.cause);
+  // An answer that is not a refusal counts another hour than the one that is used up.
+  if (!/^HTTP\S* (403|429)/.test(String(answer))) return undefined;
+  const seconds = String(answer).match(/^x-ratelimit-reset: (\d+)/im)?.[1];
+  return seconds && Number(seconds) * 1000;
 }
 
 /** Fails if GitHub doesn't have the newest commit of the branch here. */
@@ -220,12 +227,23 @@ export async function start(
 
   const repeat = inputs.findLast((input) => input.startsWith('repeat='))?.slice('repeat='.length);
   const repeats = Number(repeat) > 1;
-  const end = clock.now() + (repeats ? WAIT_AT_MOST : 0);
-  if (repeats) await waitForRoom(count, clock, end);
+  if (repeats) await waitForRoom(count, clock);
 
   const fields = inputs.flatMap((input) => ['--raw-field', input]);
   const ask = () => run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields]);
-  const said = await retryWhenLimited(ask, clock, end);
+  const said = await ask().catch(async (error) => {
+    if (!/rate limit/i.test(String(error))) throw error;
+    const refused = "The run was NOT started: GitHub's limit of requests is used up.";
+    if (!repeats) throw new Error(`${refused} Try again later.`);
+    const reset = (await limitResets(run)) || clock.now() + LOOK_EVERY;
+    // A little later, as clocks differ.
+    const pause = Math.min(Math.max(reset - clock.now(), 0) + 10_000, WAIT_AT_MOST);
+    clock.log(`${refused} Trying once more in ${Math.ceil(pause / 60_000)} min.`);
+    await clock.sleep(pause);
+    return ask().catch((again) => {
+      throw new Error(`The run was NOT started. ${again instanceof Error ? again.message : again}`);
+    });
+  });
   const link = said.match(/https:\S+\/actions\/runs\/\d+/)?.[0];
   if (!link) {
     clock.log(`Started. For its link: gh run list --workflow e2e.yml --branch ${branch}`);

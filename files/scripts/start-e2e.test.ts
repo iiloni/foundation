@@ -52,7 +52,7 @@ test('without room, repeats say so in one line and look again every 5 minutes', 
   assert.equal(clock.minutes(), 10);
   assert.equal(looks(), 3);
   assert.equal(clock.lines.length, 2);
-  assert.match(clock.lines[0], /^No room for repeats: 27 jobs .* 5 min\.$/);
+  assert.match(clock.lines[0], /^No room for repeats: 27 or more jobs .* 5 min\.$/);
 });
 
 test('repeats start after an hour without room', async () => {
@@ -70,8 +70,8 @@ const gh: Run = async (_, args) =>
     ? 'example'
     : JSON.stringify([
         { nameWithOwner: 'example/acme', pushedAt: '2026-01-30T00:00:00Z' },
-        { nameWithOwner: 'example/other', pushedAt: '2026-01-01T00:00:00Z' },
-        { nameWithOwner: 'example/quiet', pushedAt: '2025-01-01T00:00:00Z' },
+        { nameWithOwner: 'example/other', pushedAt: '2026-01-25T00:00:00Z' },
+        { nameWithOwner: 'example/quiet', pushedAt: '2026-01-23T00:00:00Z' },
       ]);
 const answers: Record<string, unknown> = {
   'repos/example/acme/actions/runs?status=queued&per_page=100': { workflow_runs: [{ id: 1 }] },
@@ -99,6 +99,20 @@ test('counts unfinished jobs in every repo in use, and each run once', async () 
   };
   assert.equal(await countJobs(gh, get, now), 4);
   assert.deepEqual(asked.sort(), Object.keys(answers).sort());
+});
+
+test('stops asking once there is no room', async () => {
+  let asked = 0;
+  const get: Get = async (path) => {
+    if (path.includes('/jobs')) {
+      asked++;
+      return { jobs: Array.from({ length: 4 }, () => ({ status: 'queued' })) };
+    }
+    const runs = Array.from({ length: 30 }, (_, id) => ({ id }));
+    return { workflow_runs: path.includes('acme') && path.includes('queued') ? runs : [] };
+  };
+  assert.ok((await countJobs(gh, get, now)) > 26);
+  assert.equal(asked, 8);
 });
 
 test('requests of one kind run side by side', async () => {
@@ -271,28 +285,40 @@ test('repeats wait before the run starts, and other runs do not', async () => {
   }
 });
 
-test('only repeats try again when the limit of requests stops the start', async () => {
-  const attempt = async (repeat: string, message: string, failures: number) => {
+test('a start refused by the limit of requests says so, and repeats try once more', async () => {
+  const limited = 'gh workflow failed: HTTP 403: API rate limit exceeded';
+  const attempt = async (repeat: string, message: string, failures: number, answer: string) => {
     const clock = fakeClock();
     let tries = 0;
     const run: Run = async (command, args) => {
       if (command !== 'gh') return args[0] === 'ls-remote' ? 'abc\tref' : 'abc';
+      if (args[0] === 'api') throw new Error('gh api failed', { cause: answer });
       if (tries++ < failures) throw new Error(message);
       return LINK;
     };
     const uncounted = () => Promise.reject(new Error('GitHub answered 403'));
-    const link = await start(['-f', `repeat=${repeat}`], run, uncounted, clock).catch(String);
-    return { link, tries, minutes: clock.minutes() };
+    const said = await start(['-f', `repeat=${repeat}`], run, uncounted, clock).catch(String);
+    return { said, tries, minutes: Math.floor(clock.minutes()), lines: clock.lines };
   };
-  const limited = 'HTTP 403: API rate limit exceeded';
-  assert.deepEqual(await attempt('2', limited, 2), { link: LINK, tries: 3, minutes: 10 });
-  assert.deepEqual(await attempt('2', limited, 99), {
-    link: `Error: ${limited}`,
-    tries: 13,
-    minutes: 60,
-  });
-  assert.equal((await attempt('1', limited, 1)).tries, 1);
-  assert.equal((await attempt('2', 'HTTP 422: Unexpected inputs', 1)).tries, 1);
+  const refusal = 'HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: 1200\n';
+
+  const second = await attempt('2', limited, 1, refusal);
+  assert.deepEqual([second.said, second.tries, second.minutes], [LINK, 2, 20]);
+  assert.match(second.lines[1], /^The run was NOT started: .* once more in 21 min\.$/);
+  // An answer that is no refusal, or none at all, does not tell when.
+  for (const answer of [refusal.replace('403 Forbidden', '200 OK'), '']) {
+    assert.equal((await attempt('2', limited, 1, answer)).minutes, 5);
+  }
+  // Never more than an hour, whatever the header says.
+  assert.equal((await attempt('2', limited, 1, refusal.replace('1200', '999999'))).minutes, 60);
+
+  const never = await attempt('2', limited, 9, refusal);
+  assert.match(String(never.said), /The run was NOT started\. .*rate limit/);
+  assert.equal(never.tries, 2);
+  const single = await attempt('1', limited, 1, refusal);
+  assert.match(String(single.said), /The run was NOT started/);
+  assert.deepEqual([single.tries, single.minutes], [1, 0]);
+  assert.equal((await attempt('2', 'HTTP 422: Unexpected inputs', 1, refusal)).tries, 1);
 });
 
 test('asks only for what changed since the last look', async (t) => {
