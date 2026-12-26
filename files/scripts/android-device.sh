@@ -4,8 +4,9 @@
 # channel and build steps.
 #
 # Agents run this too, on a host where someone's own phone is often connected. So a device is
-# only ever picked for a person at a terminal: anyone else names one. And an emulator is never
-# picked for anybody, because it usually belongs to an agent that is using it.
+# only ever picked for a person at a terminal: anyone else names one, and so does an agent that
+# has a terminal. And an emulator is never picked for anybody, because it usually belongs to an
+# agent that is using it.
 
 # "<serial> (<model>)" for each serial, one per line, with what is wrong with those that are
 # not ready. Reads android_select_device's models and states.
@@ -56,7 +57,7 @@ android_pick_device() {
 # Exports ANDROID_SERIAL, which adb reads, as the device that $1 (--target) or else
 # ANDROID_SERIAL names: a serial, or else the only device with a serial that starts with it or
 # a model or device name that contains it. With neither set, a person at a terminal gets the
-# only physical device or is asked, and anyone else gets the list and an error.
+# only physical device or is asked, and anyone else, or an agent, gets the list and an error.
 android_select_device() {
     local target=${1:-${ANDROID_SERIAL:-}} wanted wanted_name listing serial state model name product
     local -a physical=() emulators=() waiting=() matches=() waiting_matches=()
@@ -139,8 +140,8 @@ android_select_device() {
         echo "No Android device is ready:" >&2
         android_describe "${waiting[@]}" >&2
         return 1
-    elif [[ ! -t 0 || ! -t 2 ]]; then
-        echo "Name the device to install on with --target or ANDROID_SERIAL. Without a terminal none is picked:" >&2
+    elif [[ ! -t 0 || ! -t 2 || -n ${AI_AGENT:-}${CLAUDECODE:-} ]]; then
+        echo "Name the device to install on with --target or ANDROID_SERIAL. None is picked for an agent or without a terminal:" >&2
         android_describe "${ready[@]}" "${waiting[@]}" >&2
         return 1
     else
@@ -158,11 +159,19 @@ android_select_device() {
     export ANDROID_SERIAL=$target
 }
 
-# Prints what `cap run android --target` calls the chosen device. It knows a running emulator
-# only by the name of its virtual device, not by its serial.
+# Prints what `cap run android --target` calls the chosen device. It lists most emulators by
+# serial, but one with an older image only by the name of its virtual device.
 android_cap_target() {
-    local name
+    local listed name
     if [[ $ANDROID_SERIAL != emulator-* ]]; then
+        printf '%s\n' "$ANDROID_SERIAL"
+        return 0
+    fi
+    if ! listed=$(pnpm --dir "$(dirname "${BASH_SOURCE[0]}")/../apps/web" exec cap run android --list --json); then
+        printf '%s\n' "$listed" "Could not list the devices that live reload can use." >&2
+        return 1
+    fi
+    if [[ $listed == *"\"id\":\"$ANDROID_SERIAL\""* ]]; then
         printf '%s\n' "$ANDROID_SERIAL"
         return 0
     fi
@@ -171,6 +180,15 @@ android_cap_target() {
     name=${name%$'\r'}
     if [[ -z $name || $name == KO:* ]]; then
         echo "Could not read the name of the virtual device on $ANDROID_SERIAL." >&2
+        return 1
+    fi
+    if [[ $listed != *"\"id\":\"$name\""* ]]; then
+        echo "Live reload finds $ANDROID_SERIAL neither by serial nor by its name, $name. Use --static." >&2
+        return 1
+    fi
+    # Given a name, it takes the first emulator that has it.
+    if (($(adb devices | grep -c '^emulator-') > 1)); then
+        echo "Live reload knows $ANDROID_SERIAL only as $name, and another emulator may have that name. Stop the others, or use --static." >&2
         return 1
     fi
     printf '%s\n' "$name"
