@@ -153,11 +153,11 @@ export async function reusableMainRun(
   }
   // Names cannot show that a matrix entry is missing. Unless the one expected spec
   // job is the only one, the matrix changed and main needs fresh CI.
-  if (
-    scope === 'specs' &&
-    jobs.filter((job) => job.name.startsWith('changed E2E specs')).length !== 1
-  )
+  const specJobs = jobs.map((job) => job.name).filter((n) => n.startsWith('changed E2E specs'));
+  if (scope === 'specs' && (specJobs.length !== 1 || specJobs[0] !== selectedJob)) {
+    console.log(`Expected only the job "${selectedJob}", got ${JSON.stringify(specJobs)}.`);
     return null;
+  }
   const required = {
     full: requiredJobs,
     web: requiredJobs,

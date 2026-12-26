@@ -301,7 +301,7 @@ test('main reuses a spec-only run only when its one spec job passed', async () =
     mainRun(
       [pr],
       [approved],
-      // The other names and results are from Throw's run for 4a988d06b.
+      // The other names and results are from a real spec-only run.
       [
         marker,
         result('check'),
