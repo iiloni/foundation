@@ -12,7 +12,7 @@ const library = join(import.meta.dirname, 'android-device.sh');
 const fakeAdb = `#!/usr/bin/env bash
 [[ $1 == help ]] || echo "\${ANDROID_SERIAL:-none} $*" >>"$FAKE_ADB/log"
 case "$1 $2" in
-  "devices -l") cat "$FAKE_ADB/devices" ;;
+  "devices -l" | "devices ") cat "$FAKE_ADB/devices" ;;
   "help ") cat "$FAKE_ADB/help" 2>/dev/null || echo "--fastdeploy: use fast deploy" ;;
   "emu avd") [[ ! -e "$FAKE_ADB/console" ]] || { cat "$FAKE_ADB/console"; exit 0; }; printf 'pixel_api36\\r\\nOK\\r\\n' ;;
   "install -r")
@@ -23,6 +23,13 @@ case "$1 $2" in
     ;;
   "shell am") cat "$FAKE_ADB/launch" 2>/dev/null || echo Starting ;;
 esac
+`;
+
+// Stands in for `cap run android --list --json`.
+const fakePnpm = `#!/usr/bin/env bash
+[[ "$*" == "--dir "*"/apps/web exec cap run android --list --json" ]] || exit 64
+cat "$FAKE_ADB/targets"
+[[ ! -e "$FAKE_ADB/targets-fail" ]]
 `;
 
 const PHONE = 'PHONE1 device usb:1-1 product:one model:Slab_One device:granite transport_id:1';
@@ -36,18 +43,21 @@ const UNAUTHORIZED = 'LOCKED1 unauthorized usb:1-2 transport_id:5';
 const OFFLINE = 'GONE1 offline transport_id:6';
 
 type Options = { target?: string; serial?: string };
+type Agent = { AI_AGENT?: string; CLAUDECODE?: string };
 
 function fixture(t: TestContext, devices: string[] = [PHONE]) {
   const dir = mkdtempSync(join(tmpdir(), 'acme-android-device-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const write = (name: string, text: string) => writeFileSync(join(dir, name), text);
   write('adb', fakeAdb);
-  chmodSync(join(dir, 'adb'), 0o755);
+  write('pnpm', fakePnpm);
+  for (const name of ['adb', 'pnpm']) chmodSync(join(dir, name), 0o755);
   write('devices', `List of devices attached\n${devices.map((line) => `${line}\n`).join('')}\n`);
 
   const env = (serial?: string) => {
     const inherited: Record<string, string | undefined> = { ...process.env };
-    delete inherited.ANDROID_SERIAL;
+    // Agents often run these tests.
+    for (const name of ['ANDROID_SERIAL', 'AI_AGENT', 'CLAUDECODE']) delete inherited[name];
     return {
       ...inherited,
       PATH: `${dir}${delimiter}${process.env.PATH}`,
@@ -75,14 +85,18 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
       existsSync(join(dir, 'log')) ? readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') : [],
     select: (options?: Options) => run(select, options),
     /** Runs on a terminal of its own, typing one of `keys` each time it asks. */
-    selectOnTerminal: async (t: TestContext, keys: Iterable<string> = '') => {
+    selectOnTerminal: async (
+      t: TestContext,
+      keys: Iterable<string> = '',
+      { target = '', agent = {} }: { target?: string; agent?: Agent } = {},
+    ) => {
       write('dev.sh', script(select));
-      const command = onTerminal(['bash', join(dir, 'dev.sh'), '']);
+      const command = onTerminal(['bash', join(dir, 'dev.sh'), target]);
       if (!command) {
         t.skip('requires script or python3 to open a terminal');
         return null;
       }
-      const child = spawn(command[0]!, command.slice(1), { env: env() });
+      const child = spawn(command[0]!, command.slice(1), { env: { ...env(), ...agent } });
       const pending = [...keys];
       let output = '';
       for (const stream of [child.stdout, child.stderr]) {
@@ -226,6 +240,26 @@ for (const [name, devices] of [
   });
 }
 
+for (const agent of [{ AI_AGENT: 'some-agent' }, { CLAUDECODE: '1' }]) {
+  test(`on a terminal, never picks or asks for an agent with ${Object.keys(agent)[0]}`, async (t) => {
+    for (const devices of [[PHONE], [PHONE, TABLET], [EMULATOR]]) {
+      const adb = fixture(t, devices);
+      const result = await adb.selectOnTerminal(t, '', { agent });
+      if (!result) return;
+      assert.equal(result.status, 1, result.output);
+      assert.match(
+        result.output,
+        /^Name the device to install on .* for an agent or without a ter/,
+      );
+      for (const device of devices)
+        assert.ok(result.output.includes(`  ${device.split(' ')[0]} (`));
+      assert.deepEqual(adb.log(), [listing]);
+    }
+    const named = await fixture(t).selectOnTerminal(t, '', { agent, target: 'slab' });
+    assert.deepEqual(named, { status: 0, output: 'Using PHONE1 (Slab_One).\nselected=PHONE1\n' });
+  });
+}
+
 test('on a terminal, asks before using even the only emulator', async (t) => {
   const result = await fixture(t, [EMULATOR]).selectOnTerminal(t, '1');
   if (!result) return;
@@ -350,19 +384,63 @@ for (const reason of ['INSTALL_FAILED_UPDATE_INCOMPATIBLE', 'INSTALL_PARSE_FAILE
   });
 }
 
-test('gives cap run the name of an emulator, and the serial of any other device', (t) => {
-  const adb = fixture(t);
-  const target = (serial: string) =>
+/** What `cap run` is told to use when it lists `ids`. The emulators are called pixel_api36. */
+function capTarget(t: TestContext, ids: string[], emulators = [EMULATOR]) {
+  const adb = fixture(t, [PHONE, ...emulators]);
+  adb.write(
+    'targets',
+    `${JSON.stringify(ids.map((id) => ({ name: 'Any', api: 'API 36', id })))}\n`,
+  );
+  const target = (serial = 'emulator-5554') =>
     adb.run('target=$(android_cap_target)\necho "$target"', { serial });
+  return { adb, target };
+}
+
+test('gives cap run the serial of any device but an emulator, without asking', (t) => {
+  const { adb, target } = capTarget(t, []);
   assert.equal(target('192.0.2.10:5555').stdout, '192.0.2.10:5555\n');
   assert.deepEqual(adb.log(), []);
-  assert.equal(target('emulator-5554').stdout, 'pixel_api36\n');
+});
+
+test('gives cap run the serial of an emulator it lists by serial, even if two share a name', (t) => {
+  const ids = ['PHONE1', 'emulator-5554', 'emulator-5556', 'pixel_api36'];
+  const { target } = capTarget(t, ids, [EMULATOR, EMULATOR_2]);
+  for (const serial of ['emulator-5554', 'emulator-5556']) {
+    assert.equal(target(serial).stdout, `${serial}\n`);
+  }
+});
+
+test('gives cap run the name of an emulator it lists only by name', (t) => {
+  const { adb, target } = capTarget(t, ['PHONE1', 'emulator-55541', 'pixel_api36']);
+  const result = target();
+  assert.equal(result.stdout, 'pixel_api36\n', result.stderr);
+
   for (const reply of ['', 'KO: unknown command\r\n']) {
     adb.write('console', reply);
-    const nameless = target('emulator-5554');
+    const nameless = target();
     assert.equal(nameless.status, 1);
     assert.match(nameless.stderr, /Could not read the name of the virtual device on emulator-5554/);
   }
+});
+
+test('stops when another emulator may have the only name cap run lists', (t) => {
+  const result = capTarget(t, ['pixel_api36'], [EMULATOR, EMULATOR_2]).target();
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /emulator-5554 only as pixel_api36, and another emulator may/);
+});
+
+test('stops when cap run lists neither the serial nor the name, or cannot list', (t) => {
+  const { adb, target } = capTarget(t, ['PHONE1', 'pixel_api36_two']);
+  const unlisted = target();
+  assert.equal(unlisted.status, 1);
+  assert.match(unlisted.stderr, /emulator-5554 neither by serial nor by its name, pixel_api36\./);
+
+  adb.write('targets', 'no SDK\n');
+  adb.write('targets-fail', '');
+  const failed = target();
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /^no SDK\nCould not list the devices/);
 });
 
 test('forwards a port and opens the dev app on the chosen device', (t) => {
