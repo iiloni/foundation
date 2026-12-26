@@ -71,17 +71,30 @@ export const runner =
     }
   };
 
-/** Reads from GitHub's API without a process per request: many run at once. */
-export const reader =
-  (token: string, limit = REQUEST_LIMIT, api = 'https://api.github.com'): Get =>
-  async (path) => {
+/**
+ * Reads from GitHub's API without a process per request: many run at once. It keeps the answers,
+ * as one that has not changed since doesn't count towards GitHub's limit of requests.
+ */
+export function reader(token: string, limit = REQUEST_LIMIT, api = 'https://api.github.com'): Get {
+  const kept = new Map<string, { etag: string; answer: unknown }>();
+  return async (path) => {
+    const known = kept.get(path);
     const response = await fetch(`${api}/${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json' },
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/vnd.github+json',
+        ...(known && { 'if-none-match': known.etag }),
+      },
       signal: AbortSignal.timeout(limit),
     });
+    if (known && response.status === 304) return known.answer;
     if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
-    return response.json();
+    const answer: unknown = await response.json();
+    const etag = response.headers.get('etag');
+    if (etag) kept.set(path, { etag, answer });
+    return answer;
   };
+}
 
 /** Jobs that run or wait in the owner's repos. Fails unless every request is answered. */
 export async function countJobs(run: Run, get: Get, now = Date.now()) {
@@ -111,9 +124,20 @@ export async function countJobs(run: Run, get: Get, now = Date.now()) {
   return jobs.reduce((sum, count) => sum + count, 0);
 }
 
+function jobCounter(run: Run) {
+  let get: Get | undefined;
+  return async () => {
+    get ??= reader(await run('gh', ['auth', 'token']));
+    return countJobs(run, get);
+  };
+}
+
 /** Returns once repeats may start. A count that fails never stops them. */
-export async function waitForRoom(count: () => Promise<number>, { now, sleep, log }: Clock) {
-  const end = now() + WAIT_AT_MOST;
+export async function waitForRoom(
+  count: () => Promise<number>,
+  { now, sleep, log }: Clock,
+  end = now() + WAIT_AT_MOST,
+) {
   while (true) {
     let busy: number;
     try {
@@ -137,6 +161,27 @@ export async function waitForRoom(count: () => Promise<number>, { now, sleep, lo
   }
 }
 
+/** Asks again while GitHub refuses only because all agents together have asked too much. */
+async function retryWhenLimited(
+  ask: () => Promise<string>,
+  { now, sleep, log }: Clock,
+  end: number,
+) {
+  while (true) {
+    try {
+      return await ask();
+    } catch (error) {
+      const left = end - now();
+      if (left <= 0 || !/rate limit/i.test(String(error))) throw error;
+      const pause = Math.min(LOOK_EVERY, left);
+      log(
+        `GitHub's limit of requests is used up. Trying again in ${Math.ceil(pause / 60_000)} min.`,
+      );
+      await sleep(pause);
+    }
+  }
+}
+
 /** Fails if GitHub doesn't have the newest commit of the branch here. */
 export async function requirePushed(run: Run, branch: string) {
   const ref = `refs/heads/${branch}`;
@@ -156,7 +201,7 @@ export async function requirePushed(run: Run, branch: string) {
 export async function start(
   args: string[],
   run: Run = runner(),
-  count = async () => countJobs(run, reader(await run('gh', ['auth', 'token']))),
+  count = jobCounter(run),
   clock = realClock,
 ) {
   const { values } = parseArgs({
@@ -174,10 +219,13 @@ export async function start(
   await requirePushed(run, branch);
 
   const repeat = inputs.findLast((input) => input.startsWith('repeat='))?.slice('repeat='.length);
-  if (Number(repeat) > 1) await waitForRoom(count, clock);
+  const repeats = Number(repeat) > 1;
+  const end = clock.now() + (repeats ? WAIT_AT_MOST : 0);
+  if (repeats) await waitForRoom(count, clock, end);
 
   const fields = inputs.flatMap((input) => ['--raw-field', input]);
-  const said = await run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields]);
+  const ask = () => run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields]);
+  const said = await retryWhenLimited(ask, clock, end);
   const link = said.match(/https:\S+\/actions\/runs\/\d+/)?.[0];
   if (!link) {
     clock.log(`Started. For its link: gh run list --workflow e2e.yml --branch ${branch}`);

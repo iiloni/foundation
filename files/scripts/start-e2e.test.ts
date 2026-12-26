@@ -270,3 +270,50 @@ test('repeats wait before the run starts, and other runs do not', async () => {
     assert.equal(startedAt, waited, repeat);
   }
 });
+
+test('only repeats try again when the limit of requests stops the start', async () => {
+  const attempt = async (repeat: string, message: string, failures: number) => {
+    const clock = fakeClock();
+    let tries = 0;
+    const run: Run = async (command, args) => {
+      if (command !== 'gh') return args[0] === 'ls-remote' ? 'abc\tref' : 'abc';
+      if (tries++ < failures) throw new Error(message);
+      return LINK;
+    };
+    const uncounted = () => Promise.reject(new Error('GitHub answered 403'));
+    const link = await start(['-f', `repeat=${repeat}`], run, uncounted, clock).catch(String);
+    return { link, tries, minutes: clock.minutes() };
+  };
+  const limited = 'HTTP 403: API rate limit exceeded';
+  assert.deepEqual(await attempt('2', limited, 2), { link: LINK, tries: 3, minutes: 10 });
+  assert.deepEqual(await attempt('2', limited, 99), {
+    link: `Error: ${limited}`,
+    tries: 13,
+    minutes: 60,
+  });
+  assert.equal((await attempt('1', limited, 1)).tries, 1);
+  assert.equal((await attempt('2', 'HTTP 422: Unexpected inputs', 1)).tries, 1);
+});
+
+test('asks only for what changed since the last look', async (t) => {
+  let changed = 1;
+  const statuses: number[] = [];
+  const server = createServer((request, response) => {
+    const etag = `"${changed}"`;
+    response.statusCode = request.headers['if-none-match'] === etag ? 304 : 200;
+    statuses.push(response.statusCode);
+    response.setHeader('etag', etag);
+    response.end(response.statusCode === 200 ? JSON.stringify({ changed }) : undefined);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  const get = reader('x', 5_000, `http://127.0.0.1:${port}`);
+  assert.deepEqual([await get('a'), await get('a')], [{ changed: 1 }, { changed: 1 }]);
+  changed = 2;
+  assert.deepEqual(await get('a'), { changed: 2 });
+  assert.deepEqual(statuses, [200, 304, 200]);
+});
