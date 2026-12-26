@@ -1,10 +1,25 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { type TestContext, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const library = join(import.meta.dirname, 'android-device.sh');
 
@@ -569,4 +584,448 @@ test('forwards a port and opens the dev app on the chosen device', (t) => {
   const failed = adb.run('android_launch', options);
   assert.equal(failed.status, 0);
   assert.match(failed.stderr, /Error type 3\nInstalled, but it did not open by itself\./);
+});
+
+// Stands in for the emulator, under the name its process has. `$FAKE/proc` lists it, so that the
+// script sees no real one.
+const fakeEmulator = `#!/usr/bin/env bash
+echo "$*" >>"$FAKE/started"
+[[ ! -e "$FAKE/broken" ]] || { echo "no luck today"; exit 1; }
+if [[ -e "$FAKE/grows" ]]; then head -c 256M /dev/zero | tail -n 1 >/dev/null; exit 137; fi
+[[ ! -e "$FAKE/slow" ]] || sleep 1.5
+ln -s "/proc/$$" "$FAKE/proc/$$"
+qemu="$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64-headless"
+exec -a "$qemu" bash -c 'trap "[[ ! -e \\$FAKE/lingers ]] || sleep 2; exit 0" TERM; while :; do sleep 0.1; done' "$@"
+`;
+
+// Answers for the emulator that was started last, and logs each call.
+const fakeEmulatorAdb = `#!/usr/bin/env bash
+echo "$*" >>"$FAKE/adb-log"
+case "$*" in
+  devices) printf 'List of devices attached\\nPHONE1\\tdevice\\n'; cat "$FAKE/devices" 2>/dev/null ;;
+  "-s emulator-"*" emu avd name") tail -n 1 "$FAKE/started" | cut -d' ' -f2; echo OK ;;
+  "-s emulator-"*" shell getprop sys.boot_completed") echo 1 ;;
+esac
+exit 0
+`;
+
+type Checkout = { root: string; home: string };
+
+// A host of its own: its checkouts, turns, memory, processes and Android SDK.
+function emulatorFixture(t: TestContext) {
+  if (!existsSync('/proc/locks') || spawnSync('setpriv', ['--version']).error) {
+    t.skip('requires Linux and util-linux');
+    return null;
+  }
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acme-emulator-')));
+  const at = (...path: string[]) => join(dir, ...path);
+  for (const path of ['bin', 'proc', 'turns', 'cache', 'sdk/emulator']) {
+    mkdirSync(at(path), { recursive: true });
+  }
+  mkdirSync(at('sdk/system-images/android-36/google_apis/x86_64'), { recursive: true });
+  writeFileSync(at('sdk/emulator/emulator'), fakeEmulator, { mode: 0o755 });
+  writeFileSync(at('bin/adb'), fakeEmulatorAdb, { mode: 0o755 });
+  const setFree = (gb: number) =>
+    writeFileSync(
+      at('meminfo'),
+      `MemTotal: ${32 * 1024 ** 2} kB\nMemAvailable: ${gb * 1024 ** 2} kB\nSwapFree: ${4 * 1024 ** 2} kB\n`,
+    );
+  setFree(20);
+
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    PATH: `${at('bin')}${delimiter}${process.env.PATH}`,
+    FAKE: dir,
+    ANDROID_HOME: at('sdk'),
+    XDG_CACHE_HOME: at('cache'),
+    DEV_TURN_DIR: at('turns'),
+  };
+  for (const name of ['BASH_ENV', 'ANDROID_SERIAL', 'DEV_RUN_MEMORY_MB', 'GITHUB_ACTIONS']) {
+    delete env[name];
+  }
+
+  function checkout(name: string): Checkout {
+    const root = at(name);
+    mkdirSync(join(root, 'scripts'), { recursive: true });
+    for (const file of ['android-device.sh', 'turn-queue.sh', 'memory-limit.sh']) {
+      copyFileSync(join(import.meta.dirname, file), join(root, 'scripts', file));
+    }
+    spawnSync('git', ['init', '-q', root]);
+    const id = spawnSync('bash', ['-c', 'printf %s "$0" | sha256sum | cut -c 1-10', root]);
+    return { root, home: at('cache/acme-emulator', `acme-${id.stdout.toString().trim()}`) };
+  }
+
+  function run({ root }: Checkout, command: string, setup = '') {
+    const script = `set -euo pipefail
+for file in turn-queue memory-limit android-device; do source "$0/scripts/$file.sh"; done
+emulator_proc=$FAKE/proc emulator_kvm=/dev/null meminfo=$FAKE/meminfo memory_poll=1
+${setup}
+emulator_main "$1"`;
+    const child = spawn('bash', ['--norc', '-c', script, root, command], { env });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.on('data', (chunk) => {
+        output += chunk;
+      });
+    }
+    const closed = once(child, 'close').then(([status]) => ({ status, output }));
+    return {
+      closed,
+      kill: () => child.kill('SIGTERM'),
+      waitFor: (text: string) =>
+        until(
+          () => output.includes(text),
+          () => output,
+        ),
+    };
+  }
+
+  const started = () =>
+    existsSync(at('started')) ? readFileSync(at('started'), 'utf8').trim().split('\n') : [];
+  const running = () => readdirSync(at('proc')).filter((pid) => existsSync(join('/proc', pid)));
+  // Whether nobody has the turn.
+  const isFree = () =>
+    spawnSync('flock', ['-n', at('turns/fetch-emulator.lock'), 'true']).status === 0;
+  t.after(async () => {
+    for (const pid of running()) process.kill(Number(pid), 'SIGKILL');
+    await until(isFree, () => 'the turn is still taken');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, at, checkout, run, setFree, started, running, isFree };
+}
+
+async function until(done: () => boolean, describe: () => string) {
+  const deadline = Date.now() + 20_000;
+  while (!done()) {
+    assert.ok(Date.now() < deadline, `waited too long: ${describe()}`);
+    await delay(50);
+  }
+}
+
+/** Holds a lock of the queue until released, as one of Fetch's runs does. */
+async function hold(t: TestContext, path: string) {
+  const holder = spawn('flock', [path, 'sh', '-c', 'echo held; cat']);
+  t.after(() => holder.stdin.end());
+  await once(holder.stdout, 'data');
+  return () => {
+    holder.stdin.end();
+    return once(holder, 'close');
+  };
+}
+
+async function listens(server: Server, port: number) {
+  server.listen(port, '127.0.0.1');
+  return once(server, 'listening').then(
+    () => true,
+    () => false,
+  );
+}
+
+/** Makes the last `start` look like it was `minutes` ago. */
+function startedAgo({ home }: Checkout, minutes: number) {
+  const time = new Date(Date.now() - minutes * 60_000);
+  utimesSync(join(home, 'since'), time, time);
+}
+
+describe('this checkout’s own emulator', { concurrency: 4 }, () => {
+  test('starts one, keeps it for the next command, and stops it', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    const first = await host.run(own, 'start').closed;
+    assert.equal(first.status, 0, first.output);
+    const [, serial] = first.output.match(/^Ready: .* --static --target (emulator-\d+)$/m) ?? [];
+    assert.ok(serial, first.output);
+    // The shell that started it is gone, and the turn is still taken and signed.
+    assert.equal(host.isFree(), false);
+    const note = readFileSync(host.at('turns/fetch-emulator.lock'), 'utf8');
+    assert.match(note, new RegExp(`^\\d+ emulator in ${own.root} since \\d\\d:\\d\\d\n$`));
+
+    startedAgo(own, 20);
+    const second = await host.run(own, 'start').closed;
+    assert.equal(second.status, 0, second.output);
+    assert.match(second.output, /already running/);
+    assert.ok(second.output.includes(`--target ${serial}\n`));
+    assert.equal(host.started().length, 1);
+    assert.match(host.started()[0] ?? '', /-no-window/);
+
+    const stopped = await host.run(own, 'stop').closed;
+    assert.equal(stopped.status, 0, stopped.output);
+    assert.match(
+      stopped.output,
+      /^Stopped the emulator of this checkout\.\n(.*\n)?It ended at .* told to stop\.\n$/,
+    );
+    assert.deepEqual(host.running(), []);
+    assert.equal(existsSync(own.home), false);
+    assert.equal(host.isFree(), true);
+
+    // Everything but the look at what is connected names the emulator, and nothing ends the server.
+    const calls = readFileSync(host.at('adb-log'), 'utf8').trim().split('\n');
+    const others = calls.filter((call) => !call.startsWith(`-s ${serial} `));
+    assert.deepEqual(others, ['start-server', 'devices']);
+  });
+
+  test('stop leaves the emulator of another checkout alone', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    assert.equal((await host.run(own, 'start').closed).status, 0);
+    const other = await host.run(host.checkout('two'), 'stop').closed;
+    assert.deepEqual(other, { status: 0, output: 'No emulator of this checkout is running.\n' });
+    assert.equal(host.running().length, 1);
+    assert.equal(host.isFree(), false);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('waits for the line, then the turn, and gives up in the end', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const releaseTurn = await hold(t, host.at('turns/fetch-emulator.lock'));
+    writeFileSync(host.at('turns/fetch-emulator.lock'), '1 e2e in /somewhere since 09:41');
+    const own = host.checkout('one');
+    const late = await host.run(own, 'start', 'emulator_wait=1').closed;
+    assert.equal(late.status, 1);
+    assert.match(late.output, /Now: e2e in \/somewhere since 09:41\./);
+    assert.match(late.output, /Gave up after waiting/);
+
+    const releaseLine = await hold(t, host.at('turns/fetch-emulator-queue.lock'));
+    const waiting = host.run(own, 'start');
+    await waiting.waitFor('Waiting for a turn');
+    // Not yet first in line, it does not reach for the turn.
+    await releaseTurn();
+    assert.equal(host.isFree(), true);
+    assert.deepEqual(host.started(), []);
+    await releaseLine();
+    const { status, output } = await waiting.closed;
+    assert.equal(status, 0, output);
+    // Whoever comes next can stand in line while it runs.
+    const line = host.at('turns/fetch-emulator-queue.lock');
+    assert.equal(spawnSync('flock', ['-n', line, 'true']).status, 0);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('waits for an emulator without a turn, and holds up nobody meanwhile', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const name = '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64';
+    const script = 'exec -a "$0" bash -c "read -r _" -avd theirs -port 5554';
+    const theirs = spawn('bash', ['-c', script, name]);
+    t.after(() => theirs.stdin.end());
+    symlinkSync(`/proc/${theirs.pid}`, host.at('proc', String(theirs.pid)));
+    const own = host.checkout('one');
+    const waiting = host.run(own, 'start');
+    await waiting.waitFor(`only one may run at a time: theirs (process ${theirs.pid})`);
+    await until(host.isFree, () => 'it holds the turn');
+    assert.equal(theirs.exitCode, null);
+    theirs.stdin.end();
+    const { status, output } = await waiting.closed;
+    assert.equal(status, 0, output);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('waits for memory without the turn, then gives up', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    host.setFree(5);
+    const own = host.checkout('one');
+    const late = await host.run(own, 'start', 'memory_limit=2').closed;
+    assert.equal(late.status, 1);
+    assert.match(
+      late.output,
+      /Waiting for memory to run an emulator.* 5120 MB is available and it/,
+    );
+    assert.match(late.output, /it needs 7168 MB/);
+    assert.match(late.output, /Gave up on an emulator/);
+    const waiting = host.run(own, 'start');
+    await waiting.waitFor('Waiting for memory');
+    assert.equal(host.isFree(), true);
+    host.setFree(8);
+    const { status, output } = await waiting.closed;
+    assert.equal(status, 0, output);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('ends one that nobody asked more time for', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    await host.run(own, 'start').closed;
+    startedAgo(own, 59);
+    await delay(2500);
+    assert.equal(host.running().length, 1);
+    startedAgo(own, 60);
+    await until(host.isFree, () => 'the turn is still taken');
+    assert.deepEqual(host.running(), []);
+    assert.equal(existsSync(join(own.home, 'avd')), false);
+    // The next command says what happened, once.
+    const { output } = await host.run(own, 'stop').closed;
+    assert.match(output, /^No emulator of this checkout is running\.$/m);
+    assert.match(output, /^It ended at .* as nobody asked for more time in 60 minutes\.$/m);
+    assert.doesNotMatch((await host.run(own, 'stop').closed).output, /It ended/);
+  });
+
+  test('gives way after half an hour to whoever waits, and gets no more time then', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    // Linux lists a lock under the process that took it, and in a container not once that is gone.
+    const probe = `exec 9>>"$0"; flock -n 9; grep -q ":$(stat -c %i "$0") " /proc/locks`;
+    if (spawnSync('bash', ['-c', probe, host.at('probe')]).status !== 0) {
+      t.skip('requires /proc/locks to list held locks, which it does not in a container');
+      return;
+    }
+    const [own, other] = [host.checkout('one'), host.checkout('two')];
+    await host.run(own, 'start').closed;
+    startedAgo(own, 29);
+    const waiting = host.run(other, 'start');
+    await waiting.waitFor(`Now: emulator in ${own.root}`);
+    const again = await host.run(own, 'start').closed;
+    assert.match(again.output, /Another checkout is waiting for a turn, so it gets no more time/);
+    assert.equal(host.started().length, 1);
+    startedAgo(own, 30);
+    const { status, output } = await waiting.closed;
+    assert.equal(status, 0, output);
+    assert.equal(host.started().length, 2);
+    const ended = readFileSync(join(own.home, 'ended'), 'utf8');
+    assert.match(ended, /as another checkout was waiting for a turn/);
+    await host.run(other, 'stop').closed;
+  });
+
+  test('ends with its checkout, and leaves nothing behind', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    await host.run(own, 'start').closed;
+    rmSync(own.root, { recursive: true });
+    await until(host.isFree, () => 'the turn is still taken');
+    assert.deepEqual(host.running(), []);
+    assert.equal(existsSync(own.home), false);
+  });
+
+  test('says so when the emulator does not start', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    writeFileSync(host.at('broken'), '');
+    const { status, output } = await host.run(host.checkout('one'), 'start').closed;
+    assert.equal(status, 1);
+    assert.match(output, /by itself\. This is the end of its log\.\n(.*\n)*no luck today\n$/);
+    await until(host.isFree, () => 'the turn is still taken');
+  });
+
+  test('waits for the process that keeps the emulator, however slow the host is', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    // Until it runs a program of its own, a new process looks like the shell that started it.
+    const slow = 'setsid() { sleep 1; exec setsid "$@"; }';
+    const { status, output } = await host.run(own, 'start', slow).closed;
+    assert.equal(status, 0, output);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('says so when its memory limit ended the emulator', async (t) => {
+    // As the script asks for one: GitHub's runners refuse only --slice-inherit.
+    const probe = ['--user', '--scope', '--quiet', '--slice-inherit', '-p', 'OOMPolicy=continue'];
+    if (spawnSync('systemd-run', [...probe, 'true']).status !== 0) {
+      t.skip('requires systemd scopes');
+      return;
+    }
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    writeFileSync(host.at('grows'), '');
+    const limits = join(own.root, 'scripts/memory-limit.sh');
+    const text = readFileSync(limits, 'utf8');
+    writeFileSync(limits, `${text}\nswap_limit=0 emulator_memory=64M\n`);
+    const { status, output } = await host.run(own, 'start').closed;
+    assert.equal(status, 1);
+    assert.match(
+      output,
+      /It ended at .* as it reached its memory limit of 64M\. .* start a new one/,
+    );
+  });
+
+  test('a start that is killed while it waits holds up nobody', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const release = await hold(t, host.at('turns/fetch-emulator.lock'));
+    const own = host.checkout('one');
+    const killed = host.run(own, 'start');
+    await killed.waitFor('Waiting for a turn');
+    await delay(200);
+    killed.kill();
+    await killed.closed;
+    const line = host.at('turns/fetch-emulator-queue.lock');
+    await until(
+      () => spawnSync('flock', ['-n', line, 'true']).status === 0,
+      () => 'the line is still taken',
+    );
+    const { status, output } = await host.run(own, 'stop').closed;
+    assert.equal(status, 0, output);
+    await release();
+  });
+
+  test('takes up the emulator of a start that was interrupted', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    writeFileSync(host.at('slow'), '');
+    const own = host.checkout('one');
+    const interrupted = host.run(own, 'start');
+    await interrupted.waitFor('Starting an emulator');
+    interrupted.kill();
+    await interrupted.closed;
+    const { status, output } = await host.run(own, 'start').closed;
+    assert.equal(status, 0, output);
+    assert.match(output, /already running/);
+    assert.equal(host.started().length, 1);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('stops one whose files are gone', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    await host.run(own, 'start').closed;
+    rmSync(host.at('cache'), { recursive: true });
+    const again = await host.run(own, 'start').closed;
+    assert.equal(again.status, 0, again.output);
+    rmSync(host.at('cache'), { recursive: true });
+    const { status, output } = await host.run(own, 'stop').closed;
+    assert.equal(status, 0, output);
+    assert.deepEqual(host.running(), []);
+    assert.equal(host.isFree(), true);
+  });
+
+  test('starts a new one while the last is ending', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    writeFileSync(host.at('lingers'), '');
+    const own = host.checkout('one');
+    await host.run(own, 'start').closed;
+    startedAgo(own, 60);
+    await until(
+      () => existsSync(join(own.home, 'ending')),
+      () => 'it is not ending',
+    );
+    const { status, output } = await host.run(own, 'start').closed;
+    assert.equal(status, 0, output);
+    assert.match(output, /just ending\.\n(.*\n)*It ended at .* nobody asked for more time/);
+    assert.equal(host.started().length, 2);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('takes a port that nothing else has', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    writeFileSync(host.at('devices'), 'emulator-5554\toffline\n');
+    // The first that is free, as other checkouts may run this test too.
+    const server = createServer();
+    t.after(() => server.close());
+    let held = 5557;
+    while (!(await listens(server, held))) held += 2;
+    const own = host.checkout('one');
+    const { output } = await host.run(own, 'start').closed;
+    const port = Number(output.match(/--target emulator-(\d+)$/m)?.[1]);
+    assert.ok(port > 5554 && port !== held - 1, output);
+    await host.run(own, 'stop').closed;
+  });
 });
