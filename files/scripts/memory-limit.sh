@@ -2,7 +2,11 @@
 # Gives each heavy run a memory limit of its own, so that one that grows without end is ended
 # before it takes the memory of everything else on the machine. Sourced by dev.sh, which sets
 # `compose` before it calls the functions for the container. The limits are well above what runs
-# were measured to need (iiloni/foundation#PR), so raise one that ends a good run.
+# were measured to need (FND-18), so raise one that ends a good run.
+#
+# A Gradle daemon outlives the run that started it and keeps its limit, so every build that may
+# reuse it has to fit: today the web apps' own. Fetch's never do, as its Gradle version and JVM
+# arguments differ.
 #
 # Swap is held in memory (zram) on the development server, so a run may move only 1 GB there:
 # enough for what it no longer uses, too little to fill it for everyone.
@@ -13,10 +17,15 @@ e2e_memory=6G
 android_memory=6G
 
 # For the app's container, where check, test and build run beside the dev server. The development
-# Compose file reads these and sets no limit without them, as on GitHub.
+# Compose file reads these and sets no limit without them, as on GitHub. Postgres and Electric get
+# this much each, about six times what they were seen to use: ending a database is worse than
+# ending a run.
 app_memory_gb=10
+database_memory_gb=2
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
+    # Compose's swap limit is for memory and swap together.
     export ACME_APP_MEMORY=${app_memory_gb}g ACME_APP_MEMORY_SWAP=$((app_memory_gb + 1))g
+    export ACME_DATABASE_MEMORY=${database_memory_gb}g ACME_DATABASE_MEMORY_SWAP=$((database_memory_gb + 1))g
 fi
 
 # Runs a command on the host with at most $1 of memory (8G), or without a limit where systemd

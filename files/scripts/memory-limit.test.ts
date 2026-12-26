@@ -17,6 +17,8 @@ function environment(extra: Record<string, string> = {}) {
   delete env.GITHUB_ACTIONS;
   delete env.ACME_APP_MEMORY;
   delete env.ACME_APP_MEMORY_SWAP;
+  delete env.ACME_DATABASE_MEMORY;
+  delete env.ACME_DATABASE_MEMORY_SWAP;
   return { ...env, ...extra };
 }
 
@@ -107,9 +109,10 @@ for (const [name, script, extra] of [
   });
 }
 
-test('gives Compose a limit for the app container, except on GitHub', () => {
-  const show = 'printenv ACME_APP_MEMORY ACME_APP_MEMORY_SWAP || true';
-  assert.match(bash(show).stdout, /^\d+g\n\d+g\n$/);
+test('gives Compose limits for the containers, except on GitHub', () => {
+  const names = ['APP_MEMORY', 'APP_MEMORY_SWAP', 'DATABASE_MEMORY', 'DATABASE_MEMORY_SWAP'];
+  const show = `printenv ${names.map((name) => `ACME_${name}`).join(' ')} || true`;
+  assert.match(bash(show).stdout, /^(\d+g\n){4}$/);
   assert.equal(bash(show, { GITHUB_ACTIONS: 'true' }).stdout, '');
 });
 

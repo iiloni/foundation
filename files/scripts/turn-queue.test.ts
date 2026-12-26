@@ -320,9 +320,9 @@ test('lets only one of several waiting runs start on the same free memory', asyn
   assert.equal(others.length, 0);
   const second = runs.find((run) => run !== first);
   assert.ok(second);
-  // After a minute the first has grown, so what is still available is really free.
-  const minuteAgo = new Date(Date.now() - 61_000);
-  utimesSync(join(fixture.slots, 'slot-1.lock'), minuteAgo, minuteAgo);
+  // After three minutes the first has grown, so what is still available is really free.
+  const earlier = new Date(Date.now() - 181_000);
+  utimesSync(join(fixture.slots, 'slot-1.lock'), earlier, earlier);
   await second.waitFor('admitted');
   await first.release();
   await second.release();
@@ -375,9 +375,9 @@ test('asks for less for tests than for a check, and sets as much aside', async (
 test('asks for more memory when swap is full', async (t) => {
   const fixture = memoryFixture(t);
   if (!fixture) return;
-  fixture.setFree(4.5, 0.25);
-  const run = fixture.run('tree', fixture.env);
-  await run.waitFor('4608 MB is available and it needs 4864 MB.');
+  fixture.setFree(4.5, 0);
+  const run = fixture.run('tree', { ...fixture.env, DEV_RUN_MEMORY_MB: undefined, KIND: 'test' });
+  await run.waitFor('4608 MB is available and it needs 5120 MB.');
   fixture.setFree(4.5, 1);
   await run.waitFor('admitted');
   await run.release();

@@ -18,8 +18,8 @@ run_memory_mb() {
 run_swap_mb=1024
 # A smaller machine may never have that much, so a run asks for this share of it at most.
 run_memory_share=4
-# Seconds until a run has grown to most of what it needs, going by those measured.
-memory_settle=60
+# Seconds until a run has grown to what it needs. Of those measured, the slowest check took 161.
+memory_settle=180
 # Seconds between looks, between reminders, and until a run gives up.
 memory_poll=5 memory_remind=300 memory_limit=1800
 meminfo=/proc/meminfo
