@@ -12,6 +12,7 @@ import {
   emptyState,
   loadState,
   parseConfig,
+  patiently,
   saveState,
   statusOf,
   uuidv7,
@@ -593,4 +594,23 @@ test('operation IDs are valid UUIDv7s', () => {
   for (const value of ids) assert.match(value, pattern);
   assert.equal(new Set(ids).size, 50);
   assert.equal(Number.parseInt(ids[0].replaceAll('-', '').slice(0, 12), 16), now);
+});
+
+test('a refused read is tried twice more, unless the answer is that nothing is there', async () => {
+  const reading = async (failures: number, message: string) => {
+    let reads = 0;
+    const waits: number[] = [];
+    const answer = await patiently(
+      async () => {
+        if (reads++ < failures) throw new Error(message);
+        return 'answer';
+      },
+      async (ms) => waits.push(ms),
+    ).catch((error) => error.message);
+    return [answer, reads, waits.length];
+  };
+  assert.deepEqual(await reading(0, 'HTTP 403'), ['answer', 1, 0]);
+  assert.deepEqual(await reading(2, 'HTTP 403'), ['answer', 3, 2]);
+  assert.deepEqual(await reading(3, 'HTTP 403'), ['HTTP 403', 3, 2]);
+  assert.deepEqual(await reading(3, 'HTTP 404'), ['HTTP 404', 1, 0]);
 });

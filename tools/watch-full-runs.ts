@@ -24,6 +24,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { z } from 'zod';
@@ -589,6 +590,22 @@ export function saveState(path: string, state: z.infer<typeof stateSchema>) {
   renameSync(`${path}.new`, path);
 }
 
+/** GitHub refuses a read now and then. Only for reads: a change may have worked all the same. */
+export async function patiently<T>(
+  read: () => Promise<T>,
+  sleep: (ms: number) => Promise<unknown> = setTimeout,
+) {
+  for (const wait of [5_000, 20_000]) {
+    try {
+      return await read();
+    } catch (error) {
+      if (/HTTP 404/.test(String(error))) throw error;
+      await sleep(wait);
+    }
+  }
+  return read();
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -616,7 +633,7 @@ async function main() {
     try {
       const raw = ['-H', 'Accept: application/vnd.github.raw+json'];
       const endpoint = `repos/${repo}/contents/.github/workflows/ci.yml?ref=main`;
-      const switchedOn = hasSchedule(await run('gh', ['api', ...raw, endpoint]));
+      const switchedOn = hasSchedule(await patiently(() => run('gh', ['api', ...raw, endpoint])));
       const app = config.apps[slug];
       if (!switchedOn) {
         console.log(`${name}: no scheduled full run`);
@@ -626,7 +643,8 @@ async function main() {
       state[slug] ??= emptyState();
       const world: World = {
         now: Date.now,
-        read: async (path) => JSON.parse(await run('gh', ['api', `repos/${repo}/${path}`])),
+        read: async (path) =>
+          JSON.parse(await patiently(() => run('gh', ['api', `repos/${repo}/${path}`]))),
         post: async (path, fields) => {
           await run('gh', act(repo, path, fields));
           console.log(`${name}: ${path}`);

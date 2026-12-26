@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Tells the orchestrator that tools/watch-full-runs.ts failed. It uses nothing of that tool, so
-# that whatever broke it can't silence this. At most one message every 6 hours.
+# that whatever broke it can't silence this. One failed check is often GitHub being briefly
+# unavailable, so it waits until none has succeeded for 40 minutes. At most one message every 6 hours.
 set -euo pipefail
 
 state=${XDG_STATE_HOME:-$HOME/.local/state}/foundation
 stamp=$state/full-runs-told
 mkdir -p "$state"
+[[ -z "$(find "$state/full-runs-ok" -mmin -40 2>/dev/null)" ]] || exit 0
 [[ -z "$(find "$stamp" -mmin -360 2>/dev/null)" ]] || exit 0
 
 # A message to a thread that waits for an answer would become that answer. The next check, 15
