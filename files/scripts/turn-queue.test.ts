@@ -256,10 +256,10 @@ function memoryFixture(t: TestContext, totalGb = 32) {
     return null;
   }
   const meminfo = join(fixture.dir, 'meminfo');
-  const setFree = (gb: number) =>
+  const setFree = (gb: number, swapGb = 4) =>
     writeFileSync(
       meminfo,
-      `MemTotal: ${totalGb * 1024 ** 2} kB\nMemFree: 1 kB\nMemAvailable: ${gb * 1024 ** 2} kB\n`,
+      `MemTotal: ${totalGb * 1024 ** 2} kB\nMemFree: 1 kB\nMemAvailable: ${gb * 1024 ** 2} kB\nSwapFree: ${swapGb * 1024 ** 2} kB\n`,
     );
   const env = {
     DEV_TEST_SLOTS: '2',
@@ -350,10 +350,21 @@ test('gives its slot back if the memory went to something else while it queued',
   await waiting.release();
 });
 
+test('asks for more memory when swap is full', async (t) => {
+  const fixture = memoryFixture(t);
+  if (!fixture) return;
+  fixture.setFree(4.5, 0.25);
+  const run = fixture.run('tree', fixture.env);
+  await run.waitFor('4608 MB is available and it needs 4864 MB.');
+  fixture.setFree(4.5, 1);
+  await run.waitFor('admitted');
+  await run.release();
+});
+
 test('asks for no more than a quarter of a smaller machine', async (t) => {
   const fixture = memoryFixture(t, 12);
   if (!fixture) return;
-  fixture.setFree(3);
+  fixture.setFree(3, 0);
   const run = fixture.run('tree', fixture.env);
   await run.waitFor('admitted');
   await run.release();

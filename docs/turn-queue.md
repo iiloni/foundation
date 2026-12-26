@@ -20,10 +20,11 @@ own implementation, so what follows is a contract: change it only in every repo 
   checkout's lock and any private pool. Once it has a slot, and before it releases the gate or writes
   its line, it may look once more. If the memory is gone, it gives both back and waits outside again.
   How much a run needs, and whether it looks at all, is up to each repo. The web apps ask for
-  `run_memory_mb` in `turn-queue.sh`, or a quarter of a smaller machine's memory, and give up after half
-  an hour. They set the same aside for every held slot whose line is less than a minute old, whichever
-  repo wrote it, so write the line when a run gets its slot and not again later. `DEV_RUN_MEMORY_MB`
-  overrides the amount for the web apps, and 0 turns their check off.
+  `run_memory_mb` in `turn-queue.sh`, and for more when swap is nearly full, but never for more than a
+  quarter of the machine's memory. They give up after half an hour. They set the same aside for every
+  held slot whose line is less than a minute old, whichever repo wrote it, so write the line when a
+  run gets its slot and not again later. `DEV_RUN_MEMORY_MB` overrides the amount for the web apps,
+  and 0 turns their check off.
 - **Slots:** a quarter of the logical CPUs, up to four, on a host with at least 12 logical CPUs and
   24 GiB of RAM; one otherwise. `DEV_TEST_SLOTS` overrides it for every repo, and `<APP>_TEST_SLOTS`
   for one.

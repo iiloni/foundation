@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
 
 const library = join(import.meta.dirname, 'memory-limit.sh');
-// `tail` keeps the last line, and /dev/zero never ends one, so it grows until something stops it.
-const runaway = 'tail /dev/zero';
+// `tail` keeps the last line in memory, and this one is 256 MB long: more than the limit below,
+// and harmless should the limit not work.
+const runaway = "bash -c 'head -c 256M /dev/zero | tail -n 1 >/dev/null'";
 const setup = 'set -euo pipefail; source "$0"; swap_limit=0;';
 
 function environment(extra: Record<string, string> = {}) {

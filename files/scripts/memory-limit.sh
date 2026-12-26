@@ -9,12 +9,12 @@
 swap_limit=1G
 
 # For what runs on the host.
-e2e_memory=8G
-android_memory=8G
+e2e_memory=6G
+android_memory=6G
 
 # For the app's container, where check, test and build run beside the dev server. The development
 # Compose file reads these and sets no limit without them, as on GitHub.
-app_memory_gb=8
+app_memory_gb=10
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
     export ACME_APP_MEMORY=${app_memory_gb}g ACME_APP_MEMORY_SWAP=$((app_memory_gb + 1))g
 fi

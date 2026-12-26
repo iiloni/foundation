@@ -6,7 +6,10 @@
 
 # What a run needs to have available before it starts, in MB: what the largest kind grows by,
 # and a margin. DEV_RUN_MEMORY_MB overrides it, and 0 turns the check off.
-run_memory_mb=4096
+run_memory_mb=6144
+# Free swap absorbs a run that grows further than that. Whatever is missing from this much swap
+# has to be available in memory instead.
+run_swap_mb=1024
 # A smaller machine may never have that much, so a run asks for this share of it at most.
 run_memory_share=4
 # Seconds between looks, between reminders, and until a run gives up.
@@ -17,7 +20,7 @@ meminfo=/proc/meminfo
 # Runs that began within the last minute have yet to grow, so each has its need set aside:
 # otherwise several would start on the same free memory. $1 is the slot this run holds, if any.
 has_run_memory() {
-    local key value total=0 need=${DEV_RUN_MEMORY_MB:-$run_memory_mb}
+    local key value total=0 swap=0 cushion=0 share need=${DEV_RUN_MEMORY_MB:-$run_memory_mb}
     # On GitHub a run has the machine to itself.
     [[ -r $meminfo && -z ${GITHUB_ACTIONS:-} && $need != 0 ]] || return 0
     memory_free=
@@ -25,14 +28,18 @@ has_run_memory() {
         case $key in
             MemTotal:) total=$((value / 1024)) ;;
             MemAvailable:) memory_free=$((value / 1024)) ;;
+            SwapFree:) swap=$((value / 1024)) ;;
         esac
     done <"$meminfo"
     [[ -n $memory_free ]] || return 0
-    ((need <= total / run_memory_share)) || need=$((total / run_memory_share))
+    ((swap >= run_swap_mb)) || cushion=$((run_swap_mb - swap))
+    share=$((total / run_memory_share))
+    ((need <= share)) || need=$share
+    ((need + cushion <= share)) || cushion=$((share - need))
     # /proc/locks tells which slots are held without taking them, which only the gate's holder may.
     memory_starting=$(find "$turn_dir" -name 'slot-[0-9]*.lock' ! -name "slot-${1:-none}.lock" \
         -newermt '1 minute ago' -printf ':%i \n' | grep -cFf - /proc/locks) || true
-    memory_needed=$((need * (1 + ${memory_starting:-0})))
+    memory_needed=$((need * (1 + ${memory_starting:-0}) + cushion))
     ((memory_free >= memory_needed))
 }
 
