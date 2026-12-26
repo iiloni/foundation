@@ -19,8 +19,16 @@ case "$1 $2" in
     [[ $* == *fastdeploy* ]] && kind=fast || kind=full
     [[ ! -e "$FAKE_ADB/$kind" ]] || { cat "$FAKE_ADB/$kind" >&2; exit 1; }
     cat "$FAKE_ADB/note" 2>/dev/null
+    # Fast deploy can say nothing and succeed when Android refused the app.
+    [[ $kind != fast || ! -e "$FAKE_ADB/silent" ]] || exit 0
+    cp "\${!#}" "$FAKE_ADB/installed.apk"
     echo Success
     ;;
+  "shell pm")
+    [[ -e "$FAKE_ADB/installed.apk" ]] || exit 1
+    echo "package:$FAKE_ADB/installed.apk"
+    ;;
+  "shell cksum") [[ ! -e "$FAKE_ADB/no-cksum" ]] || exit 127; cksum "$3" ;;
   "shell am") cat "$FAKE_ADB/launch" 2>/dev/null || echo Starting ;;
 esac
 `;
@@ -43,7 +51,7 @@ const UNAUTHORIZED = 'LOCKED1 unauthorized usb:1-2 transport_id:5';
 const OFFLINE = 'GONE1 offline transport_id:6';
 
 type Options = { target?: string; serial?: string };
-type Agent = { AI_AGENT?: string; CLAUDECODE?: string };
+const AGENT_VARIABLES = ['AI_AGENT', 'CLAUDECODE', 'CODEX_THREAD_ID', 'ANTIGRAVITY_AGENT'];
 
 function fixture(t: TestContext, devices: string[] = [PHONE]) {
   const dir = mkdtempSync(join(tmpdir(), 'acme-android-device-'));
@@ -57,7 +65,7 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
   const env = (serial?: string) => {
     const inherited: Record<string, string | undefined> = { ...process.env };
     // Agents often run these tests.
-    for (const name of ['ANDROID_SERIAL', 'AI_AGENT', 'CLAUDECODE']) delete inherited[name];
+    for (const name of ['ANDROID_SERIAL', ...AGENT_VARIABLES]) delete inherited[name];
     return {
       ...inherited,
       PATH: `${dir}${delimiter}${process.env.PATH}`,
@@ -88,7 +96,7 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
     selectOnTerminal: async (
       t: TestContext,
       keys: Iterable<string> = '',
-      { target = '', agent = {} }: { target?: string; agent?: Agent } = {},
+      { target = '', agent = {} }: { target?: string; agent?: Record<string, string> } = {},
     ) => {
       write('dev.sh', script(select));
       const command = onTerminal(['bash', join(dir, 'dev.sh'), target]);
@@ -240,8 +248,9 @@ for (const [name, devices] of [
   });
 }
 
-for (const agent of [{ AI_AGENT: 'some-agent' }, { CLAUDECODE: '1' }]) {
-  test(`on a terminal, never picks or asks for an agent with ${Object.keys(agent)[0]}`, async (t) => {
+for (const variable of AGENT_VARIABLES) {
+  test(`on a terminal, never picks or asks for an agent with ${variable}`, async (t) => {
+    const agent = { [variable]: '1' };
     for (const devices of [[PHONE], [PHONE, TABLET], [EMULATOR]]) {
       const adb = fixture(t, devices);
       const result = await adb.selectOnTerminal(t, '', { agent });
@@ -330,25 +339,41 @@ test('a device that is not ready is never used, and says why', async (t) => {
   );
 });
 
-const FAST = 'PHONE1 install -r -t --fastdeploy app.apk';
-const FULL = 'PHONE1 install -r -t app.apk';
-const install = (t: TestContext, failures: Record<string, string> = {}) => {
+const FAST = 'install -r -t --fastdeploy';
+const FULL = 'install -r -t';
+const REFUSED = 'adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: why]\n';
+/** Installs a new version over an old one. `calls` leaves out the questions about what is there. */
+const install = (
+  t: TestContext,
+  files: Record<string, string> = {},
+  old: string | null = 'old version',
+) => {
   const adb = fixture(t);
-  for (const [name, text] of Object.entries(failures)) adb.write(name, text);
-  const result = adb.run('android_install app.apk\necho installed', { serial: 'PHONE1' });
-  return { ...result, calls: adb.log() };
+  adb.write('app.apk', 'new version');
+  if (old !== null) adb.write('installed.apk', old);
+  for (const [name, text] of Object.entries(files)) adb.write(name, text);
+  const result = adb.run('android_install "$FAKE_ADB/app.apk"\necho launched', {
+    serial: 'PHONE1',
+  });
+  const log = adb.log();
+  for (const call of log) assert.match(call, /^PHONE1 (install -r|shell (pm path|cksum)) /);
+  const calls = log.flatMap((call) => call.match(/install -r.*(?= \S+\/app\.apk$)/) ?? []);
+  return { ...result, calls };
 };
 
 test('installs with fast deploy alone when that works', (t) => {
-  const result = install(t);
-  assert.equal(result.stdout, 'Success\ninstalled\n');
-  assert.deepEqual(result.calls, [FAST]);
+  for (const old of ['old version', null]) {
+    const result = install(t, {}, old);
+    assert.equal(result.stdout, 'Success\nlaunched\n');
+    assert.equal(result.stderr, '');
+    assert.deepEqual(result.calls, [FAST]);
+  }
 });
 
 test('uses the name that newer versions of adb have for fast deploy', (t) => {
   const result = install(t, { help: '--deprecated-fastdeploy: use fast deploy (temporary)\n' });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.calls, ['PHONE1 install -r -t --deprecated-fastdeploy app.apk']);
+  assert.deepEqual(result.calls, ['install -r -t --deprecated-fastdeploy']);
 });
 
 test('says so when adb ignored fast deploy', (t) => {
@@ -360,29 +385,41 @@ test('says so when adb ignored fast deploy', (t) => {
   assert.deepEqual(result.calls, [FAST]);
 });
 
-test('sends the whole app when fast deploy fails', (t) => {
-  const result = install(t, { fast: 'Fast deploy is not supported\n' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /sending the whole app/);
-  assert.deepEqual(result.calls, [FAST, FULL]);
-});
-
-test('fails when neither install works', (t) => {
-  const result = install(t, { fast: 'error: closed\n', full: 'error: closed\n' });
-  assert.equal(result.status, 1);
-  assert.doesNotMatch(result.stdout, /installed/);
-  assert.deepEqual(result.calls, [FAST, FULL]);
-});
-
-for (const reason of ['INSTALL_FAILED_UPDATE_INCOMPATIBLE', 'INSTALL_PARSE_FAILED_NOT_APK']) {
-  test(`tries nothing else, uninstalling included, after ${reason}`, (t) => {
-    const result = install(t, { fast: `adb: failed to install: Failure [${reason}: why]\n` });
-    assert.equal(result.status, 1);
-    assert.match(result.stdout, new RegExp(reason));
-    assert.match(result.stderr, /The device refused the app/);
-    assert.deepEqual(result.calls, [FAST]);
+for (const [name, files] of [
+  ['fails', { fast: 'Fast deploy is not supported\n' }],
+  ['arrives damaged', { fast: 'Failure [INSTALL_PARSE_FAILED_NOT_APK: why]\n' }],
+  ['claims success but leaves the old version', { silent: '' }],
+  ['cannot be checked', { 'no-cksum': '' }],
+] as const) {
+  test(`sends the whole app when fast deploy ${name}`, (t) => {
+    const result = install(t, files);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /sending the whole app/);
+    assert.match(result.stdout, /launched/);
+    assert.deepEqual(result.calls, [FAST, FULL]);
   });
 }
+
+for (const [name, files] of [
+  ['with a silent fast deploy', { silent: '', full: REFUSED }],
+  ['with an error from both', { fast: REFUSED, full: REFUSED }],
+] as const) {
+  test(`fails when Android refuses the app, ${name}, and never uninstalls`, (t) => {
+    const result = install(t, files);
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stdout, /launched/);
+    assert.match(result.stderr, /INSTALL_FAILED_UPDATE_INCOMPATIBLE/);
+    assert.match(result.stderr, /NOT installed\. The old version is still .* data is kept/);
+    assert.deepEqual(result.calls, [FAST, FULL]);
+  });
+}
+
+test('mentions no old version when there was none', (t) => {
+  const result = install(t, { fast: 'error: closed\n', full: 'error: closed\n' }, null);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /The app was NOT installed\.\n$/);
+  assert.doesNotMatch(result.stderr, /old version/);
+});
 
 /** What `cap run` is told to use when it lists `ids`. The emulators are called pixel_api36. */
 function capTarget(t: TestContext, ids: string[], emulators = [EMULATOR]) {

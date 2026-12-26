@@ -78,7 +78,7 @@ android_select_device() {
         if [[ $state != device ]]; then
             waiting+=("$serial")
         # An emulator reached over the network has an address for a serial.
-        elif [[ $serial == emulator-* || ${model,,} == *android_sdk* || $product == *sdk_* || $name == @(emu|generic)* ]]; then
+        elif [[ $serial == emulator-* || ${model,,} == *android_sdk* || $product == *sdk_* || $name == emu* || $name == generic* ]]; then
             emulators+=("$serial")
         else
             physical+=("$serial")
@@ -140,7 +140,7 @@ android_select_device() {
         echo "No Android device is ready:" >&2
         android_describe "${waiting[@]}" >&2
         return 1
-    elif [[ ! -t 0 || ! -t 2 || -n ${AI_AGENT:-}${CLAUDECODE:-} ]]; then
+    elif [[ ! -t 0 || ! -t 2 || -n ${AI_AGENT:-}${CLAUDECODE:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_AGENT:-} ]]; then
         echo "Name the device to install on with --target or ANDROID_SERIAL. None is picked for an agent or without a terminal:" >&2
         android_describe "${ready[@]}" "${waiting[@]}" >&2
         return 1
@@ -200,6 +200,25 @@ android_forward_port() {
     echo "Forwarding port $1 through adb until the device disconnects."
 }
 
+# Prints where the device keeps the dev app's APK, or fails when it has none or can't be asked.
+android_installed_apk() {
+    local path
+    path=$(adb shell pm path org.iloni.acme.dev 2>/dev/null) || return
+    path=${path%$'\r'}
+    [[ $path == package:* ]] || return
+    printf '%s\n' "${path#package:}"
+}
+
+# Whether the dev app on the device is exactly this APK. Fails when that can't be told.
+android_has_apk() {
+    local path built installed
+    path=$(android_installed_apk) || return
+    # Both macOS and Android have cksum. It prints a checksum and the size.
+    built=$(cksum "$1" | awk '{ print $1, $2 }') || return
+    installed=$(adb shell cksum "$path" 2>/dev/null | awk '{ print $1, $2 }') || return
+    [[ -n $built && $installed == "$built" ]]
+}
+
 # Installs an APK over the app that is there, keeping its data. `cap run` sends the whole APK
 # each time, and uninstalls an app it cannot replace, along with its unsynced changes.
 android_install() {
@@ -210,20 +229,24 @@ android_install() {
     [[ $help != *--deprecated-fastdeploy* ]] || fast=--deprecated-fastdeploy
     output=$(adb install -r -t "$fast" "$apk" 2>&1) || status=$?
     printf '%s\n' "$output"
-    if ((status == 0)); then
+    # platform-tools 37.0.3 can succeed without a word although Android refused the app.
+    if ((status == 0)) && android_has_apk "$apk"; then
         # platform-tools 37.0.1 does this on Android 16 and 17, whose version it fails to read.
         [[ $output != *"Fast Deploy is only compatible"* ]] ||
             echo "This version of adb sent the whole app. Update platform-tools to send only what changed."
         return 0
     fi
-    # The package manager refused the APK itself (another signing key, no space, ...), so
-    # sending all of it would end the same way.
-    if [[ $output == *INSTALL_FAILED_* || $output == *INSTALL_PARSE_FAILED_* ]]; then
-        echo "The device refused the app. What was installed before is still there." >&2
-        return "$status"
+    # Whether Android refused the app or the changes arrived damaged, this settles it.
+    echo "Could not confirm the install that sends only the changes; sending the whole app." >&2
+    status=0
+    adb install -r -t "$apk" || status=$?
+    ((status != 0)) || return 0
+    if android_installed_apk >/dev/null; then
+        echo "The new version was NOT installed. The old version is still on the device, and its data is kept." >&2
+    else
+        echo "The app was NOT installed." >&2
     fi
-    echo "Could not send only the changes; sending the whole app." >&2
-    adb install -r -t "$apk"
+    return "$status"
 }
 
 # Opens the dev app, the only one dev.sh installs.
