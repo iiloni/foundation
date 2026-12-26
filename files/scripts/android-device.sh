@@ -1,7 +1,8 @@
-# shellcheck shell=bash
+#!/usr/bin/env bash
 # Picks the Android device `./scripts/dev.sh android` installs on, and installs the bundled
 # app there, sending only what changed. Sourced by dev.sh, which keeps the app's ports,
-# channel and build steps.
+# channel and build steps. Run by itself, it starts and stops this checkout's own emulator: see
+# the second half.
 #
 # Agents run this too, on a host where someone's own phone is often connected. So a device is
 # only ever picked for a person at a terminal: anyone else names one, and so does an agent that
@@ -279,3 +280,402 @@ android_launch() {
         echo "Installed, but it did not open by itself." >&2
     fi
 }
+
+# --- This checkout's own emulator ------------------------------------------------------------
+#
+#   ./scripts/android-device.sh start   start it, or give the running one more time
+#   ./scripts/android-device.sh stop    stop it and delete its virtual device
+#
+# It has a memory limit, and only one emulator runs on a host at a time, Fetch's included: see
+# docs/turn-queue.md in iiloni/foundation before changing the locks. A process of its own holds the
+# turn, since an agent runs each command in another shell. That process also ends an emulator that
+# was forgotten.
+#
+# The name of the virtual device tells this checkout's emulator from any other.
+
+# Seconds that one is safe from others who want a turn, and that it runs at most, both since the
+# last `start`. Then those to wait for a turn, and for Android to start.
+emulator_safe=1800 emulator_most=3600 emulator_wait=3600 emulator_boot=300
+emulator_poll=1
+emulator_image=system-images/android-36/google_apis/x86_64
+emulator_proc=/proc emulator_kvm=/dev/kvm
+
+# Prints "<pid> <port> <name>" for each emulator on this host, whoever started it.
+list_emulators() {
+    local dir name port i
+    local -a argv
+    for dir in "$emulator_proc"/[0-9]*; do
+        { mapfile -d '' -t argv <"$dir/cmdline"; } 2>/dev/null || continue
+        [[ ${argv[0]:-} == */emulator/*/qemu-system-* ]] || continue
+        name=unknown port=0
+        for ((i = 1; i < ${#argv[@]}; i++)); do
+            case ${argv[i]} in
+                -avd) name=${argv[i + 1]:-unknown} ;;
+                -port) port=${argv[i + 1]:-0} ;;
+                @*) name=${argv[i]#@} ;;
+            esac
+        done
+        printf '%s %s %s\n' "${dir##*/}" "$port" "$name"
+    done
+}
+
+# Sets emulator_pid and serial to those of this checkout's emulator, or fails if none runs.
+find_emulator() {
+    local pid port name
+    while read -r pid port name; do
+        [[ $name == "$avd" ]] || continue
+        emulator_pid=$pid serial=emulator-$port
+        return 0
+    done < <(list_emulators)
+    return 1
+}
+
+# Whether the process that keeps this checkout's emulator is there. It is before the emulator, and
+# until all is cleaned up.
+emulator_is_kept() {
+    local pid note
+    read -r pid note 2>/dev/null <"$turn_dir/fetch-emulator.lock" || return
+    [[ $pid =~ ^[1-9][0-9]*$ && $note == "emulator in $repo_root since "* ]] || return
+    tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep -q 'android-device.sh keep '
+}
+
+# Whether someone waits for the turn. The first in line holds the line until it has the turn, and
+# older scripts of Fetch wait for the turn itself. Only looks, as trying a lock would take it.
+emulator_is_wanted() {
+    local line turn
+    line=$(stat -c %i "$turn_dir/fetch-emulator-queue.lock" 2>/dev/null) || return
+    turn=$(stat -c %i "$turn_dir/fetch-emulator.lock" 2>/dev/null) || return
+    grep -qE -e "$turn_device:$line " -e "-> .*$turn_device:$turn " /proc/locks
+}
+
+# What the emulator holds itself, in MB, without the files that Linux keeps in memory for it and
+# would drop first. $1 is its memory group.
+emulator_memory_mb() {
+    local key value bytes=0
+    while read -r key value; do
+        [[ $key != anon ]] || bytes=$value
+    done 2>/dev/null <"$1/memory.stat"
+    read -r value 2>/dev/null <"$1/memory.swap.current" || value=0
+    echo $(((bytes + value) / 1024 ** 2))
+}
+
+# The group that run_with_memory_limit made for process $1. Fails if there is none.
+emulator_group() {
+    local group
+    group=$(cut -d: -f3 "/proc/$1/cgroup" 2>/dev/null) || return
+    [[ $group == *.scope/run && $group != "$(cut -d: -f3 /proc/self/cgroup)" ]] || return
+    printf '/sys/fs/cgroup%s\n' "$group"
+}
+
+# Waits for a lock, but not once this shell is gone: a flock left behind would hold up everyone.
+wait_for_lock() {
+    setpriv --pdeathsig TERM flock "$@"
+}
+
+# Takes the line and then the turn, as Fetch's runs do. Fails once emulator_wait is over.
+take_emulator_turn() {
+    local lock left holder
+    exec 7>>"$turn_dir/fetch-emulator-queue.lock" 9>>"$turn_dir/fetch-emulator.lock"
+    for lock in 7 9; do
+        ! flock -n "$lock" || continue
+        # The process that signed it comes first.
+        holder=$(<"$turn_dir/fetch-emulator.lock")
+        holder=${holder#* }
+        if ! $emulator_told; then
+            echo "Waiting for a turn, as only one emulator may run at a time. Now: ${holder:-unknown}."
+            emulator_told=true
+        fi
+        left=$((emulator_begun + emulator_wait - SECONDS))
+        ! wait_for_lock -w "$((left > 0 ? left : 0))" "$lock" || continue
+        echo "Gave up after waiting $((emulator_wait / 60)) minutes for a turn with the emulator. Try again later." >&2
+        return 1
+    done
+}
+
+# Waits for the turn with the one emulator a host may run, and for memory. Returns holding the turn.
+# It holds neither that nor the line while it waits for memory or for an emulator without a turn to
+# go away, so that Fetch's runs, which can end one that they kept, are never behind it then.
+wait_for_emulator() {
+    local others said='' emulator_begun=$SECONDS emulator_told=false
+    local memory_free memory_needed memory_starting memory_waited=0 memory_told=0
+    while :; do
+        take_emulator_turn || return
+        others=$(list_emulators | awk '{ print (NR > 1 ? ", " : "") $3 " (process " $1 ")" }' ORS='')
+        if [[ -z $others ]] && has_run_memory 'an emulator'; then
+            exec 7>&-
+            return 0
+        fi
+        exec 7>&- 9>&-
+        if [[ -z $others ]]; then
+            memory_told=$memory_waited
+            wait_for_memory 'an emulator' || return
+            continue
+        fi
+        if ((SECONDS - emulator_begun >= emulator_wait)); then
+            echo "Gave up after waiting $((emulator_wait / 60)) minutes for another emulator to stop: $others. Whoever started it has to stop it." >&2
+            return 1
+        fi
+        if [[ $others != "$said" ]]; then
+            echo "Waiting for another emulator to stop, as only one may run at a time: $others."
+            said=$others
+        fi
+        sleep "$emulator_poll"
+    done
+}
+
+# Prints a port that no emulator has. adb looks for them on these.
+free_emulator_port() {
+    local port hex listed
+    listed=$(adb devices) || return
+    for ((port = 5554; port < 5586; port += 2)); do
+        [[ $listed != *"emulator-$port"* ]] || continue
+        printf -v hex '(%04X|%04X)' "$port" "$((port + 1))"
+        ! grep -qsE "^ *[0-9]+: [0-9A-F]+:$hex [0-9A-F:]+ 0A " /proc/net/tcp /proc/net/tcp6 || continue
+        echo "$port"
+        return 0
+    done
+    echo "Every port for an emulator is taken." >&2
+    return 1
+}
+
+create_emulator() {
+    rm -rf "${home:?}"
+    mkdir -p "$home/avd/$avd.avd" "$home/tmp" || return
+    printf 'path=%s\ntarget=android-36\n' "$home/avd/$avd.avd" >"$home/avd/$avd.ini"
+    # A phone.
+    printf '%s\n' abi.type=x86_64 disk.dataPartition.size=4G fastboot.forceColdBoot=yes \
+        hw.camera.back=none hw.camera.front=none hw.cpu.arch=x86_64 hw.cpu.ncore=4 \
+        hw.gpu.enabled=yes hw.keyboard=yes hw.lcd.density=420 hw.lcd.height=2400 \
+        hw.lcd.width=1080 hw.ramSize=3072 "image.sysdir.1=$emulator_image/" tag.id=google_apis \
+        >"$home/avd/$avd.avd/config.ini"
+}
+
+# Runs the emulator on port $1, holds the turn until it has ended, and says in $home/ended why it
+# did. Runs detached, with the turn as descriptor 9.
+keep_emulator() {
+    local port=$1 job pid='' group='' now since seen used most=0 why='' log='' asked=0 sent process
+    printf -v since '%(%s)T' -1
+    # When the agent that started it ends, so does everything it started.
+    trap 'why=${why:-"as the agent or terminal that started it ended"}' TERM INT HUP
+    # The CPU draws its graphics: the GPU is no use to an emulator without a window.
+    # shellcheck disable=SC2016 # Expanded by the inner shell.
+    ANDROID_HOME=$sdk ANDROID_SDK_ROOT=$sdk ANDROID_AVD_HOME=$home/avd TMPDIR=$home/tmp \
+        run_with_memory_limit "$emulator_memory" bash -c '
+            echo "$BASHPID" >"$0/pid"
+            exec "$@" >"$0/log" 2>&1
+        ' "$home" "$sdk/emulator/emulator" -avd "$avd" -port "$port" -gpu swangle \
+        -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics >"$home/messages" 2>&1 9>&- &
+    job=$!
+    while kill -0 "$job" 2>/dev/null; do
+        [[ -n $pid ]] || { read -r pid <"$home/pid"; } 2>/dev/null || pid=''
+        [[ -z $pid || -n $group ]] || group=$(emulator_group "$pid") || group=''
+        if [[ -n $group ]]; then
+            used=$(emulator_memory_mb "$group")
+            ((used <= most)) || most=$used
+        fi
+        printf -v now '%(%s)T' -1
+        # Without the file, as when someone cleared the cache, the last time known counts.
+        ! seen=$(stat -c %Y "$home/since" 2>/dev/null) || since=$seen
+        if [[ -n $why ]]; then
+            :
+        elif [[ -e $home/stopped ]]; then
+            why='as it was told to stop'
+        elif [[ ! -e $repo_root/.git ]]; then
+            why='as its checkout is gone'
+        elif ((now - since >= emulator_most)); then
+            why="as nobody asked for more time in $((emulator_most / 60)) minutes"
+        elif ((now - since >= emulator_safe)) && emulator_is_wanted; then
+            why="as another checkout was waiting for a turn and it had had its $((emulator_safe / 60)) minutes"
+        fi
+        if [[ -n $why && -n $pid ]]; then
+            if ((asked == 0)); then
+                asked=$now
+                # For a `start` at this moment.
+                touch "$home/ending" 2>/dev/null || true
+                kill "$pid" 2>/dev/null || true
+            elif ((now - asked >= 20)); then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+        sleep "$emulator_poll" || true
+    done
+    # What it started can outlive it. An adb server is everyone's, so that stays.
+    for sent in TERM KILL; do
+        for process in $(cat "${group:-/nonexistent}/cgroup.procs" 2>/dev/null); do
+            [[ $(cat "/proc/$process/comm" 2>/dev/null) == adb ]] || kill -s "$sent" "$process" 2>/dev/null || true
+        done
+        [[ -z $group || ! -e $group ]] || sleep 1
+    done
+    if [[ ! -e $repo_root/.git ]]; then
+        rm -rf "${home:?}"
+        return 0
+    fi
+    if [[ -e $home/stopped ]]; then
+        why='as it was told to stop'
+    elif grep -q 'reached its limit' "$home/messages" 2>/dev/null; then
+        why="as it reached its memory limit of $emulator_memory. An emulator grows as it is used, so start a new one"
+    elif [[ -z $why ]]; then
+        why='by itself. This is the end of its log'
+        log=$(tail -qn 15 "$home/messages" "$home/log" 2>/dev/null) || true
+    fi
+    mkdir -p "$home"
+    {
+        ((most == 0)) || printf 'The emulator used up to %s MB of memory.\n' "$most"
+        printf 'It ended at %(%H:%M)T %s.\n%s' -1 "$why" "${log:+$log$'\n'}"
+    } >"$home/ended"
+    rm -rf "${home:?}/tmp" "${home:?}/avd"
+}
+
+# Says once how the last one ended. Fails if there is nothing to say.
+explain_emulator_end() {
+    [[ -e $home/ended ]] || return
+    cat "$home/ended"
+    rm -f "${home:?}/ended"
+}
+
+# Waits until Android runs on this checkout's emulator. Asks for its name before anything else, as
+# only that says whose it is. An adb server that this starts must not keep the checkout's lock.
+wait_for_android() {
+    local begun=$SECONDS name
+    until find_emulator &&
+        name=$(timeout 10 adb -s "$serial" emu avd name 2>/dev/null 8>&-) && [[ ${name%%[$'\r\n']*} == "$avd" ]] &&
+        [[ $(timeout 10 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null 8>&-) == 1* ]]; do
+        if ! find_emulator && ! emulator_is_kept; then
+            explain_emulator_end >&2 || echo "The emulator was stopped." >&2
+            return 1
+        fi
+        if ((SECONDS - begun >= emulator_boot)); then
+            echo "Android did not start within $((emulator_boot / 60)) minutes." >&2
+            stop_emulator >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+start_emulator() {
+    local port needed group since
+    if ! command -v adb >/dev/null; then
+        echo "adb not found; install Android platform-tools." >&2
+        return 1
+    fi
+    for needed in "$sdk/emulator/emulator" "$sdk/$emulator_image"; do
+        [[ ! -e $needed ]] || continue
+        echo "$needed is missing. Install it with: sdkmanager emulator '${emulator_image//\//;}'" >&2
+        return 1
+    done
+    if ! flock -n 8; then
+        echo "Waiting for another start in $repo_root."
+        wait_for_lock 8
+    fi
+    if [[ -e $home/ending ]] && emulator_is_kept; then
+        echo "The emulator of this checkout is just ending."
+        while emulator_is_kept; do sleep 0.2; done
+    fi
+    if find_emulator || emulator_is_kept; then
+        echo "The emulator of this checkout is already running."
+        if emulator_is_wanted; then
+            echo "Another checkout is waiting for a turn, so it gets no more time."
+        else
+            mkdir -p "$home"
+            touch "$home/since"
+        fi
+    else
+        explain_emulator_end || true
+        wait_for_emulator || return
+        # With the turn and no emulator running, these are left from ones that were killed.
+        rm -rf "${cache:?}"/*/avd "${cache:?}"/*/tmp
+        # Its server would otherwise keep these locks.
+        adb start-server 8>&- 9>&- || return
+        port=$(free_emulator_port 8>&- 9>&-) || return
+        create_emulator || return
+        touch "$home/since"
+        echo "Starting an emulator on port $port, with at most $emulator_memory of memory."
+        setsid bash "$repo_root/scripts/android-device.sh" keep "$port" </dev/null >/dev/null 2>&1 8>&- &
+        # Whoever waits reads this, and so do later commands here.
+        printf '%s emulator in %s since %(%H:%M)T\n' "$!" "$repo_root" -1 >"$turn_dir/fetch-emulator.lock"
+        exec 9>&-
+        # For a moment it still looks like this shell, not like what emulator_is_kept knows.
+        until emulator_is_kept || [[ -e $home/ended ]] || ! kill -0 "$!" 2>/dev/null; do sleep 0.05; done
+    fi
+    wait_for_android || return
+    # Such as that it has no memory limit.
+    cat "$home/messages" >&2 2>/dev/null || true
+    if group=$(emulator_group "$emulator_pid"); then
+        echo "It uses $(emulator_memory_mb "$group") MB of its limit of $emulator_memory, and grows as it is used."
+    fi
+    since=$(stat -c %Y "$home/since") || return
+    printf 'It is yours until %(%H:%M)T. After that it ends once another checkout wants one, and at %(%H:%M)T at the latest.\n' \
+        "$((since + emulator_safe))" "$((since + emulator_most))"
+    echo "Run this again for more time, and ./scripts/android-device.sh stop when you are done."
+    echo "Ready: ./scripts/dev.sh android --static --target $serial"
+}
+
+stop_emulator() {
+    local try
+    if find_emulator || emulator_is_kept; then
+        mkdir -p "$home"
+        touch "$home/stopped"
+        # The process that keeps it does this within a second, unless it was killed itself.
+        ! find_emulator || kill "$emulator_pid" 2>/dev/null || true
+        for ((try = 0; try < 150; try++)); do
+            find_emulator || emulator_is_kept || break
+            ((try != 100)) || ! find_emulator || kill -KILL "$emulator_pid" 2>/dev/null || true
+            sleep 0.2
+        done
+        if find_emulator; then
+            echo "Could not stop $serial (process $emulator_pid)." >&2
+            return 1
+        fi
+        echo "Stopped the emulator of this checkout."
+        explain_emulator_end || true
+    elif ! flock -n 8; then
+        echo "This checkout is still starting an emulator. End that command first." >&2
+        return 1
+    else
+        echo "No emulator of this checkout is running."
+        explain_emulator_end || true
+    fi
+    rm -rf "${home:?}"
+}
+
+emulator_main() {
+    local repo_root checkout avd cache home sdk turn_dir turn_device emulator_pid serial
+    case "$#:${1:-}" in
+        1:start | 1:stop)
+            if [[ ! -r /proc/locks || ! -w $emulator_kvm ]] || ! command -v flock setpriv >/dev/null; then
+                echo "This needs Linux with KVM and util-linux. Elsewhere, use Android Studio's emulator." >&2
+                return 1
+            fi
+            ;;
+        2:keep) ;;
+        *)
+            echo "Usage: ./scripts/android-device.sh start | stop" >&2
+            return 2
+            ;;
+    esac
+    repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+    avd=acme-$(printf %s "$repo_root" | sha256sum | cut -c 1-10)
+    # On disk, as /tmp can be in memory.
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}/acme-emulator
+    home=$cache/$avd
+    sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
+    find_turns || return
+    if [[ $1 == keep ]]; then
+        keep_emulator "$2"
+        return
+    fi
+    checkout=$(git -C "$repo_root" rev-parse --absolute-git-dir) || return
+    exec 8>>"$checkout/acme-emulator.lock"
+    "${1}_emulator"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    set -euo pipefail
+    # shellcheck source=scripts/turn-queue.sh
+    source "$(dirname "$0")/turn-queue.sh"
+    # shellcheck source=scripts/memory-limit.sh
+    source "$(dirname "$0")/memory-limit.sh"
+    # On one line, as the file may change while this runs.
+    emulator_main "$@"; exit
+fi
