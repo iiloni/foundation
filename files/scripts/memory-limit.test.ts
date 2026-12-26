@@ -14,6 +14,8 @@ const setup = 'set -euo pipefail; source "$0"; swap_limit=0;';
 
 function environment(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
+  // Bash reads this file before any script, even with --norc, and it could change PATH.
+  delete env.BASH_ENV;
   delete env.GITHUB_ACTIONS;
   delete env.ACME_APP_MEMORY;
   delete env.ACME_APP_MEMORY_SWAP;
@@ -23,7 +25,9 @@ function environment(extra: Record<string, string> = {}) {
 }
 
 function bash(script: string, extra?: Record<string, string>) {
-  return spawnSync('bash', ['-c', `${setup} ${script}`, library], {
+  // Without --norc, bash may take itself for a remote login and read ~/.bashrc, which can put the
+  // real commands before the stand-ins on PATH.
+  return spawnSync('bash', ['--norc', '-c', `${setup} ${script}`, library], {
     encoding: 'utf8',
     env: environment(extra),
     timeout: 20_000,
@@ -97,7 +101,10 @@ test('says why whichever processes of the run Linux ends', (t) => {
 test('Ctrl+C ends the run', async (t) => {
   if (!needsScopes(t)) return;
   const script = `${setup} run_with_memory_limit 64M bash -c 'echo started; exec sleep 30'; echo on`;
-  const child = spawn('bash', ['-c', script, library], { detached: true, env: environment() });
+  const child = spawn('bash', ['--norc', '-c', script, library], {
+    detached: true,
+    env: environment(),
+  });
   let output = '';
   child.stdout.on('data', (chunk) => {
     output += chunk;

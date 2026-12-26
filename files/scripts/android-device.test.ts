@@ -11,6 +11,15 @@ const library = join(import.meta.dirname, 'android-device.sh');
 // Logs each call with the device it goes to, and never reaches a real one.
 const fakeAdb = `#!/usr/bin/env bash
 [[ $1 == help ]] || echo "\${ANDROID_SERIAL:-none} $*" >>"$FAKE_ADB/log"
+if [[ $1 != help && -e "$FAKE_ADB/gone" ]]; then
+  [[ $1 != install || ! -e "$FAKE_ADB/returns" ]] || rm "$FAKE_ADB/gone"
+  echo "adb: device '$ANDROID_SERIAL' not found" >&2
+  exit 1
+fi
+pm() {
+  [[ -e "$FAKE_ADB/installed.apk" ]] || return 1
+  echo "package:$FAKE_ADB/installed.apk"
+}
 case "$1 $2" in
   "devices -l" | "devices ") cat "$FAKE_ADB/devices" ;;
   "help ") cat "$FAKE_ADB/help" 2>/dev/null || echo "--fastdeploy: use fast deploy" ;;
@@ -22,12 +31,11 @@ case "$1 $2" in
     # Fast deploy can say nothing and succeed when Android refused the app.
     [[ $kind != fast || ! -e "$FAKE_ADB/silent" ]] || exit 0
     cp "\${!#}" "$FAKE_ADB/installed.apk"
+    # The connection can drop once the app is there.
+    [[ ! -e "$FAKE_ADB/drops" ]] || mv "$FAKE_ADB/drops" "$FAKE_ADB/gone"
     echo Success
     ;;
-  "shell pm")
-    [[ -e "$FAKE_ADB/installed.apk" ]] || exit 1
-    echo "package:$FAKE_ADB/installed.apk"
-    ;;
+  "shell pm" | "shell pm "*) eval "\${*:2}" ;;
   "shell cksum") [[ ! -e "$FAKE_ADB/no-cksum" ]] || exit 127; cksum "$3" ;;
   "shell am") cat "$FAKE_ADB/launch" 2>/dev/null || echo Starting ;;
 esac
@@ -50,7 +58,7 @@ const REMOTE_EMULATOR = EMULATOR.replace('emulator-5554', '192.0.2.20:5555');
 const UNAUTHORIZED = 'LOCKED1 unauthorized usb:1-2 transport_id:5';
 const OFFLINE = 'GONE1 offline transport_id:6';
 
-type Options = { target?: string; serial?: string };
+type Options = { target?: string; serial?: string; extra?: Record<string, string> };
 const AGENT_VARIABLES = ['AI_AGENT', 'CLAUDECODE', 'CODEX_THREAD_ID', 'ANTIGRAVITY_AGENT'];
 
 function fixture(t: TestContext, devices: string[] = [PHONE]) {
@@ -66,8 +74,12 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
     const inherited: Record<string, string | undefined> = { ...process.env };
     // Agents often run these tests.
     for (const name of ['ANDROID_SERIAL', ...AGENT_VARIABLES]) delete inherited[name];
+    // Bash reads this file before any script, even with --norc, and it could change PATH.
+    delete inherited.BASH_ENV;
     return {
       ...inherited,
+      // `script` starts its command with this, and bash could read ~/.bashrc there too.
+      SHELL: '/bin/sh',
       PATH: `${dir}${delimiter}${process.env.PATH}`,
       FAKE_ADB: dir,
       ...(serial === undefined ? {} : { ANDROID_SERIAL: serial }),
@@ -77,16 +89,19 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
   const script = (body: string) => `set -euo pipefail\nsource "${library}"\n${body}`;
   const select = 'android_select_device "$1"\necho "selected=$ANDROID_SERIAL"';
 
-  function run(body: string, { target = '', serial }: Options = {}) {
-    const result = spawnSync('bash', ['-c', script(body), 'dev.sh', target], {
+  function run(body: string, { target = '', serial, extra }: Options = {}) {
+    // Without --norc, bash may take itself for a remote login and read ~/.bashrc, which can put
+    // the real adb first on PATH.
+    const result = spawnSync('bash', ['--norc', '-c', script(body), 'dev.sh', target], {
       encoding: 'utf8',
-      env: env(serial),
+      env: { ...env(serial), ...extra },
     });
     assert.ifError(result.error);
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
   return {
+    dir,
     write,
     run,
     log: () =>
@@ -96,15 +111,15 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
     selectOnTerminal: async (
       t: TestContext,
       keys: Iterable<string> = '',
-      { target = '', agent = {} }: { target?: string; agent?: Record<string, string> } = {},
+      { target = '', extra }: Omit<Options, 'serial'> = {},
     ) => {
       write('dev.sh', script(select));
-      const command = onTerminal(['bash', join(dir, 'dev.sh'), target]);
+      const command = onTerminal(['bash', '--norc', join(dir, 'dev.sh'), target]);
       if (!command) {
         t.skip('requires script or python3 to open a terminal');
         return null;
       }
-      const child = spawn(command[0]!, command.slice(1), { env: { ...env(), ...agent } });
+      const child = spawn(command[0]!, command.slice(1), { env: { ...env(), ...extra } });
       const pending = [...keys];
       let output = '';
       for (const stream of [child.stdout, child.stderr]) {
@@ -135,6 +150,20 @@ function onTerminal(command: string[]) {
 }
 
 const listing = 'none devices -l';
+
+test('never uses an adb that ~/.bashrc puts first', async (t) => {
+  const adb = fixture(t);
+  const home = fixture(t, [TABLET]);
+  home.write('.bashrc', `export PATH="${home.dir}:$PATH" FAKE_ADB="${home.dir}"\n`);
+  // With these, bash can take itself for a remote login.
+  const extra = { HOME: home.dir, SHLVL: '0', SSH_CLIENT: '192.0.2.1 1 22' };
+  const options = { target: 'PHONE1', extra };
+  const result = adb.select(options);
+  assert.match(result.stdout, /^selected=PHONE1$/m, result.stderr);
+  const terminal = await adb.selectOnTerminal(t, '', options);
+  if (terminal) assert.match(terminal.output, /^selected=PHONE1$/m);
+  assert.deepEqual(home.log(), []);
+});
 
 for (const [name, options, serial] of [
   ['a whole serial', { target: 'PHONE1' }, 'PHONE1'],
@@ -187,6 +216,20 @@ test('a whole address does not match a longer one', (t) => {
   const { select } = fixture(t, [NETWORK]);
   assert.equal(select({ target: '192.0.2.1' }).status, 1);
   assert.match(select({ target: '192.0.2.10' }).stdout, /^selected=192\.0\.2\.10:5555$/m);
+});
+
+test('an address with a port does not match a longer port', (t) => {
+  const { select } = fixture(t, [
+    NETWORK.replace(':5555', ':55555'),
+    NETWORK.replace('192.0.2.10', 'fold.example'),
+  ]);
+  for (const target of ['192.0.2.10:555', '192.0.2.10:5555', 'fold.example:555']) {
+    const result = select({ target });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /^No connected device matches /);
+  }
+  assert.match(select({ target: '192.0.2.10:55555' }).stdout, /^selected=192\.0\.2\.10:55555$/m);
+  assert.match(select({ target: 'Fold.example:5555' }).stdout, /^selected=fold\.example:5555$/m);
 });
 
 test('a target that an unauthorized device matches too is ambiguous, unlike an offline one', (t) => {
@@ -250,10 +293,10 @@ for (const [name, devices] of [
 
 for (const variable of AGENT_VARIABLES) {
   test(`on a terminal, never picks or asks for an agent with ${variable}`, async (t) => {
-    const agent = { [variable]: '1' };
+    const extra = { [variable]: '1' };
     for (const devices of [[PHONE], [PHONE, TABLET], [EMULATOR]]) {
       const adb = fixture(t, devices);
-      const result = await adb.selectOnTerminal(t, '', { agent });
+      const result = await adb.selectOnTerminal(t, '', { extra });
       if (!result) return;
       assert.equal(result.status, 1, result.output);
       assert.match(
@@ -264,7 +307,7 @@ for (const variable of AGENT_VARIABLES) {
         assert.ok(result.output.includes(`  ${device.split(' ')[0]} (`));
       assert.deepEqual(adb.log(), [listing]);
     }
-    const named = await fixture(t).selectOnTerminal(t, '', { agent, target: 'slab' });
+    const named = await fixture(t).selectOnTerminal(t, '', { extra, target: 'slab' });
     assert.deepEqual(named, { status: 0, output: 'Using PHONE1 (Slab_One).\nselected=PHONE1\n' });
   });
 }
@@ -290,6 +333,8 @@ test('on a terminal, asks before using an emulator on the network, whatever its 
   for (const names of [
     'product:sdk_gtablet_x86_64 model:Tablet device:emu64x',
     'product:sdk_gwear_x86_64 model:Watch device:generic_x86_64',
+    'product:vbox86p model:Phone device:vbox86p',
+    'product:aosp_cf_x86_64_phone model:Cuttlefish_x86_64_phone device:vsoc_x86_64',
   ]) {
     const devices = [`192.0.2.20:5555 device ${names} transport_id:8`];
     const result = await fixture(t, devices).selectOnTerminal(t, '1');
@@ -421,6 +466,28 @@ test('mentions no old version when there was none', (t) => {
   assert.doesNotMatch(result.stderr, /old version/);
 });
 
+for (const [name, files] of [
+  ['the connection drops', { drops: '' }],
+  ['the installed app cannot be read', { 'no-cksum': '', full: 'error: closed\n' }],
+] as const) {
+  test(`says it could not tell what is installed when ${name}`, (t) => {
+    for (const old of ['old version', null]) {
+      const result = install(t, files, old);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Could not tell whether the new version was installed\..*\n$/);
+      assert.doesNotMatch(result.stderr, /old version|NOT installed/);
+      assert.deepEqual(result.calls, [FAST, FULL]);
+    }
+  });
+}
+
+test('finds the new version there when the connection comes back', (t) => {
+  const result = install(t, { drops: '', returns: '' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /not found\nThe new version is on the device after all\.\n$/);
+  assert.match(result.stdout, /launched/);
+});
+
 /** What `cap run` is told to use when it lists `ids`. The emulators are called pixel_api36. */
 function capTarget(t: TestContext, ids: string[], emulators = [EMULATOR]) {
   const adb = fixture(t, [PHONE, ...emulators]);
@@ -436,6 +503,15 @@ function capTarget(t: TestContext, ids: string[], emulators = [EMULATOR]) {
 test('gives cap run the serial of any device but an emulator, without asking', (t) => {
   const { adb, target } = capTarget(t, []);
   assert.equal(target('192.0.2.10:5555').stdout, '192.0.2.10:5555\n');
+  assert.deepEqual(adb.log(), []);
+});
+
+test('stops when the serial has a space, which cap run cannot read', (t) => {
+  const { adb, target } = capTarget(t, []);
+  const result = target('adb-ONE (2)._adb-tls-connect._tcp');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^Live reload can't use adb-ONE \(2\)\..* space .*--static\.\n$/);
   assert.deepEqual(adb.log(), []);
 });
 
