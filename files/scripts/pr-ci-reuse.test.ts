@@ -155,7 +155,7 @@ test('a scoped run cannot supply a full pass or hide a failed selected job', asy
   const scoped = [
     { ...result('check'), steps: [result(marker, 'skipped')] },
     ...e2eJobs.map((name) => ({ ...result(name, 'skipped'), steps: [] })),
-    { ...result('changed E2E specs', 'failure'), steps: [] },
+    { ...result('changed E2E specs (1)', 'failure'), steps: [] },
   ];
   assert.equal(
     await reusablePrRun(request, runs, async (id) => ({ jobs: id === 30 ? scoped : fullJobs() })),
@@ -276,7 +276,7 @@ test('a matching tree needs the independently selected scope and every promised 
     ['web', requiredJobs],
     ['server', ['check', ...e2eJobs]],
     ['native', ['check', 'android build']],
-    ['specs', ['check', 'changed E2E specs']],
+    ['specs', ['check', 'changed E2E specs (1)']],
     ['docs', ['check']],
   ] as const) {
     const marker = { ...gate, steps: [result(`${prefix} using ${scope} at ${mergeSha}`)] };
@@ -293,6 +293,38 @@ test('a matching tree needs the independently selected scope and every promised 
     }
     assert.equal(await mainRun([pr], [approved], [gate, ...fullJobs()], scope), 23);
   }
+});
+
+test('main reuses a spec-only run only when its one spec job passed', async () => {
+  const marker = { ...gate, steps: [result(`${prefix} using specs at ${mergeSha}`)] };
+  const reuse = (...specJobs: ReturnType<typeof result>[]) =>
+    mainRun(
+      [pr],
+      [approved],
+      // The other names and results are from a real spec-only run.
+      [
+        marker,
+        result('check'),
+        ...specJobs,
+        ...['android build', ...e2eJobs].map((name) => result(name, 'skipped')),
+      ],
+      'specs',
+    );
+  const name = 'changed E2E specs (1)';
+  assert.equal(await reuse(result(name)), 23);
+  assert.equal(await reuse(), null);
+  for (const conclusion of ['failure', 'cancelled', 'skipped']) {
+    assert.equal(await reuse(result(name, conclusion)), null);
+    // GitHub drops the matrix entry from a job that never started.
+    assert.equal(await reuse(result('changed E2E specs', conclusion)), null);
+    assert.equal(await reuse(result(name), result('changed E2E specs (2)', conclusion)), null);
+    assert.equal(await reuse(result(name, conclusion), result('changed E2E specs (2)')), null);
+  }
+  // An unexpected set of jobs asks for fresh CI even when all of them passed.
+  assert.equal(await reuse(result(name), result('changed E2E specs (2)')), null);
+  assert.equal(await reuse(result(name), result(name)), null);
+  assert.equal(await reuse(result('changed E2E specs (2)')), null);
+  assert.equal(await reuse(result('changed E2E specs')), null);
 });
 
 test('even a successful full gate must prove a complete test run on the merge commit', async () => {

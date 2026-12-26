@@ -374,7 +374,7 @@ esac
     const gate = { ...passed('validation'), steps: [marker] };
     const selected =
       scope === 'specs'
-        ? [passed('check'), passed('changed E2E specs')]
+        ? [passed('check'), passed('changed E2E specs (1)')]
         : [
             { ...passed('check'), steps: [passed(`Full CI for PR 7 at ${merge}`)] },
             ...jobs.slice(1),
