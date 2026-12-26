@@ -58,13 +58,49 @@ A file that needs a flag per app is a sign that it should not be shared.
 
 ## Tools
 
-Both run on the development server, where the apps' checkouts sit beside this one.
+They run on the development server, where the apps' checkouts sit beside this one.
 
 - `node tools/rollout.ts [--app <slug>] [--dry-run]` opens or refreshes one sync PR per app that is
   behind. These PRs have a standing approval to merge when the app's CI passes, so the tool refuses
   to open one that changes anything but shared files.
 - `node tools/port-check.ts [--since <date>] [--save]` lists fixes merged in one app whose file also
   exists in a sibling, for the code that is not shared.
+- `node tools/watch-full-runs.ts --config <file> [--status]` looks after the scheduled full runs on
+  `main`, for the apps whose `ci.yml` has a `schedule`. A timer runs it every 15 minutes.
+
+### Scheduled full runs
+
+With a `schedule` in its `ci.yml`, an app runs its full suite on that schedule instead of after every
+merge. That key is the switch that the shared scripts read, for CI and for releases, but the app's
+workflows have to change in the same PR:
+
+- `ci.yml` starts no browser tests for the scope `merged`, runs `wait-for-ci.ts check` for `schedule`
+  too, saves Playwright's JSON reports, and has a `repeat failures` job that runs
+  `repeat-failures.ts`.
+- `release.yml` waits longer, with `CI_WAIT_MINUTES` and its job's own limit, since a release may
+  need a full run first.
+
+Throw's `ci.yml` is the example, and an app's `docs/ci.md` says what runs when.
+
+`tools/watch-full-runs.ts` does what a workflow can't: it files a failed run on the app's board, tells
+its orchestrator, reports flakes, and notices runs that are late, stuck or incomplete. On GitHub it
+can do two things, each at most once per commit and with the owner's `gh` sign-in: rerun the failed
+jobs of a full run, and start `ci.yml` on `main` when a merge has waited 5 hours for a full run.
+
+This repository is public, so the boards and threads it writes to are in a config file kept
+elsewhere. `configSchema` in the tool describes it, and a missing or broken one is an error. To
+install the timer, with the owner's approval:
+
+1. Put `CONFIG=<absolute path of the config>` and `ALERT_THREAD=<thread to tell when it breaks>` in
+   `~/.config/foundation/full-runs.env`.
+2. Run `pnpm install` in the primary checkout, which the units run from.
+3. Copy `tools/units/full-runs.service`, `full-runs.timer` and `full-runs-failed.service` to
+   `~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and
+   `systemctl --user enable --now full-runs.timer`.
+
+`--status` changes nothing. It prints the last full run of each app and what blocks its releases, and
+fails if the checks themselves have stopped. `systemctl --user disable --now full-runs.timer` turns
+the tool off; releases still refuse a commit whose full run failed.
 
 [docs/turn-queue.md](docs/turn-queue.md) describes the test queue, which Fetch also takes part in with
 its own code.

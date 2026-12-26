@@ -8,7 +8,7 @@ set -euo pipefail
 node scripts/foundation.ts check --remote
 
 case "$1" in
-    full|docs) exec pnpm check ;;
+    full|docs|merged) exec pnpm check ;;
     web|server|specs|native) ;;
     *) exit 1 ;;
 esac

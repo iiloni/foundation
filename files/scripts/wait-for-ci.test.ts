@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ciToReuse, passedCi, waitForCi } from './wait-for-ci.ts';
+import { ciToReuse, passedCi, requireFixOf, standingFailures, waitForCi } from './wait-for-ci.ts';
 
 const sha = 'a'.repeat(40);
 const run = {
@@ -313,6 +313,131 @@ test('PR evidence cannot bypass pending or failed exact CI, and a full retry tak
   assert.equal(attempts, 0);
 });
 
+// One digit per commit, in the order they reached `main`. Letters never did.
+const commit = (name: number | string) => String(name).repeat(40);
+const compare = async (base: string, head: string) => {
+  const [from, to] = [base === 'main' ? '9' : base[0], head[0]];
+  if (from === to) return 'identical';
+  if (/\D/.test(from + to)) return 'diverged';
+  return from < to ? 'ahead' : 'behind';
+};
+const full = (id: number, name: number | string, overrides = {}) => ({
+  ...run,
+  id,
+  head_sha: commit(name),
+  event: 'schedule',
+  run_attempt: 1,
+  html_url: `https://example.com/${id}`,
+  ...overrides,
+});
+const red = { conclusion: 'failure' };
+const standing = async (
+  runs: object[],
+  read = async (_id: number): Promise<unknown> => ({ jobs }),
+) => (await standingFailures({ workflow_runs: runs }, read, compare)).map(({ id }) => id);
+
+test('a scheduled run on main is a full pass for a release, but only with every job', async () => {
+  const input = { workflow_runs: [{ ...run, event: 'schedule' }] };
+  assert.equal(await passedCi(sha, input, async () => ({ jobs })), run.html_url);
+  const skipped = jobs.map((job) => ({ ...job, conclusion: 'skipped' }));
+  const renamed = jobs.map((job) => ({ ...job, name: `${job.name} 2` }));
+  for (const other of [skipped, renamed, jobs.slice(1), []]) {
+    assert.equal(await passedCi(sha, input, async () => ({ jobs: other })), null);
+  }
+  const branch = { workflow_runs: [{ ...run, event: 'schedule', head_branch: 'feature' }] };
+  assert.equal(await passedCi(sha, branch, async () => ({ jobs })), null);
+});
+
+test('a merge that was only checked is no full pass, and its failure no failed full run', async () => {
+  const checked = [
+    jobs[0],
+    ...jobs.slice(1).map((job) => ({ ...job, conclusion: 'skipped' })),
+    { name: 'validation', status: 'completed', conclusion: 'success' },
+  ];
+  assert.equal(
+    await passedCi(sha, { workflow_runs: [run] }, async () => ({ jobs: checked })),
+    null,
+  );
+  const input = { workflow_runs: [{ ...run, ...red }] };
+  const read = async () => assert.fail('Nothing passed');
+  assert.equal(await ciToReuse(sha, input, read, 2, 1, true), null);
+  await assert.rejects(ciToReuse(sha, input, read, 2, 1), /Rerun the failed CI explicitly/);
+  // A full run that failed is not quietly tried again until it passes.
+  for (const event of ['schedule', 'workflow_dispatch']) {
+    const failed = { workflow_runs: [{ ...run, ...red, event }] };
+    await assert.rejects(ciToReuse(sha, failed, read, 2, 1, true), /Rerun the failed CI/);
+  }
+});
+
+test('a failed full run stands until its commit or a later one passes, whatever started it', async () => {
+  for (const event of ['schedule', 'workflow_dispatch']) {
+    const failed = full(10, 5, { ...red, event });
+    assert.deepEqual(await standing([failed]), [10]);
+    assert.deepEqual(await standing([failed, full(8, 4)]), [10], 'an older pass');
+    assert.deepEqual(await standing([failed, full(12, 4, { event: 'workflow_dispatch' })]), [10]);
+    for (const later of [5, 6]) {
+      assert.deepEqual(await standing([failed, full(12, later)]), []);
+      assert.deepEqual(
+        await standing([failed, full(12, later, { event: 'workflow_dispatch' })]),
+        [],
+      );
+    }
+    // Neither a green run that tested nothing nor one still going clears it.
+    assert.deepEqual(await standing([failed, full(12, 6)], async () => ({ jobs: [] })), [10]);
+    const going = { status: 'in_progress', conclusion: null };
+    assert.deepEqual(await standing([failed, full(12, 6, going)]), [10]);
+  }
+  assert.deepEqual(await standing([full(8, 4), full(10, 5)]), []);
+  assert.deepEqual(await standing([]), []);
+});
+
+test('every end but success is a failed full run, also while it is being repeated', async () => {
+  for (const conclusion of ['failure', 'cancelled', 'timed_out', 'startup_failure', null]) {
+    assert.deepEqual(await standing([full(10, 5, { conclusion })]), [10], String(conclusion));
+  }
+  for (const status of ['queued', 'in_progress']) {
+    const again = { status, conclusion: null, run_attempt: 2 };
+    assert.deepEqual(await standing([full(10, 5, again)]), [10], status);
+    assert.deepEqual(await standing([full(10, 5, { ...again, run_attempt: 1 })]), []);
+  }
+  // The rerun passed. A scheduled run on the same commit had stopped in between.
+  assert.deepEqual(await standing([full(10, 5, { run_attempt: 2 }), full(12, 5, red)]), []);
+});
+
+test('runs elsewhere do not block releases, and missing answers never clear a failure', async () => {
+  const manual = { ...red, event: 'workflow_dispatch' };
+  assert.deepEqual(await standing([full(10, 'a', manual)]), []);
+  assert.deepEqual(await standing([full(10, 5, { ...red, event: 'push' })]), []);
+  // A fix that passed on its branch is not on `main` yet, even though it is ahead of the failure.
+  const passed = full(12, 'b', { event: 'workflow_dispatch' });
+  const branched = async (base: string, head: string) =>
+    head === commit('b') ? (base === 'main' ? 'diverged' : 'ahead') : compare(base, head);
+  const left = await standingFailures(
+    { workflow_runs: [full(10, 5, red), passed] },
+    async () => ({ jobs }),
+    branched,
+  );
+  assert.deepEqual(left.length, 1);
+  assert.deepEqual(await standing([full(10, 5, { ...red, path: 'other.yml' })]), []);
+  const failed = [full(10, 5, red), full(12, 6)];
+  await assert.rejects(standing(failed, async () => ({})));
+  await assert.rejects(standing(failed, async () => Promise.reject(new Error('offline'))));
+  await assert.rejects(standing([{ ...full(10, 5, red), run_attempt: undefined }]));
+  const offline = async () => Promise.reject(new Error('offline'));
+  await assert.rejects(
+    standingFailures({ workflow_runs: failed }, async () => ({ jobs }), offline),
+  );
+});
+
+test('while main is red, only the failed commit or a later one can be released', async () => {
+  const failures = [full(10, 5, red)];
+  for (const name of [5, 6]) await requireFixOf(failures, commit(name), compare);
+  for (const name of [4, 'a']) {
+    await assert.rejects(requireFixOf(failures, commit(name), compare), /nothing older can be/);
+  }
+  await requireFixOf([], commit(4), compare);
+});
+
 test('stable and preview verify the tagged squash against full or scoped PR jobs', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'acme-release-ci-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -393,4 +518,119 @@ esac
     writeFileSync(join(cwd, 'jobs.json'), JSON.stringify({ jobs: [wrongBase, ...selected] }));
     assert.match(release('v1.2.3').stderr, /Requested full CI/);
   }
+});
+
+test('with a scheduled full run, a release takes no partial PR pass and stops while main is red', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'acme-release-scheduled-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.com');
+  mkdirSync(join(cwd, '.github/workflows'), { recursive: true });
+  const schedule = "  schedule:\n    - cron: '23 0/4 * * *'\n";
+  const workflow = (triggers: string) =>
+    writeFileSync(join(cwd, '.github/workflows/ci.yml'), `on:\n  push:\n${triggers}\njobs:\n`);
+  workflow(schedule);
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const parent = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'README.md'), 'A change to the documentation\n');
+  git('add', '.');
+  git('commit', '-qm', 'squash');
+  const tagged = git('rev-parse', 'HEAD');
+  const tree = git('rev-parse', 'HEAD^{tree}');
+  const [head, merge] = ['b'.repeat(40), 'c'.repeat(40)];
+  const passed = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
+  const file = (name: string, content: unknown) =>
+    writeFileSync(join(cwd, name), JSON.stringify(content));
+  file('pr.json', [
+    {
+      number: 7,
+      base: { ref: 'main' },
+      head: { sha: head },
+      merged_at: 'today',
+      merge_commit_sha: tagged,
+    },
+  ]);
+  file('approval.json', {
+    workflow_runs: [{ ...run, id: 2, event: 'pull_request', head_sha: head }],
+  });
+  file('own.json', [{ workflow_runs: [{ ...run, head_sha: tagged }] }]);
+  writeFileSync(
+    join(cwd, 'gh'),
+    `#!/bin/sh
+echo "$*" >> requests
+case "$*" in
+  *"runs?head_sha="*) cat own.json ;;
+  *"runs?event=schedule&"*) cat scheduled.json ;;
+  *"runs?event=workflow_dispatch&"*) echo '[{"total_count":0,"workflow_runs":[]}]' ;;
+  *runs/1/jobs*) echo '[{"jobs":[${JSON.stringify(passed('check'))}]}]' ;;
+  *commits/*/pulls) cat pr.json ;;
+  *"runs?event=pull_request"*) cat approval.json ;;
+  *runs/2/jobs*) cat jobs.json ;;
+  *compare/${'d'.repeat(40)}...${tagged}*) echo '{"status":"behind"}' ;;
+  *compare/${parent}...${tagged}*) echo '{"status":"ahead"}' ;;
+  *dispatches*) echo 'Requested full CI' >&2; exit 1 ;;
+  *) echo "Unexpected request $*" >&2; exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const pull = (scope: string) => {
+    const gate = {
+      ...passed('validation'),
+      steps: [passed(`Validated PR 7 on ${parent} with tree ${tree} using ${scope} at ${merge}`)],
+    };
+    const check = { ...passed('check'), steps: [passed(`Full CI for PR 7 at ${merge}`)] };
+    file('jobs.json', { jobs: [gate, check, ...(scope === 'full' ? jobs.slice(1) : [])] });
+  };
+  const scheduled = (...runs: object[]) =>
+    file('scheduled.json', [{ total_count: runs.length, workflow_runs: runs }]);
+  const release = () => {
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [new URL('./wait-for-ci.ts', import.meta.url).pathname],
+      {
+        cwd,
+        encoding: 'utf8',
+        env: {
+          PATH: `${cwd}:${process.env.PATH}`,
+          GITHUB_SERVER_URL: 'https://github.com',
+          GITHUB_REPOSITORY: 'example/acme',
+          GITHUB_REF_NAME: 'v1.2.3',
+          GITHUB_SHA: tagged,
+        },
+      },
+    );
+    return { status, output: stdout + stderr };
+  };
+  const failure = { ...run, id: 9, event: 'schedule', run_attempt: 1, ...red };
+
+  scheduled();
+  pull('docs');
+  assert.match(release().output, /Requested full CI/);
+  pull('full');
+  const accepted = release();
+  assert.equal(accepted.status, 0, accepted.output);
+
+  // The fix for a failed commit needs a full run of its own, even after a full PR pass.
+  scheduled({ ...failure, head_sha: parent });
+  assert.match(release().output, /needs its own full run[\s\S]*Requested full CI/);
+  scheduled({ ...failure, head_sha: 'd'.repeat(40) });
+  const blocked = release();
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.output, /nothing older can be released/);
+  // GitHub said there are more runs than it listed.
+  file('scheduled.json', [{ total_count: 3, workflow_runs: [] }]);
+  assert.match(release().output, /GitHub left out some schedule runs/);
+
+  // Without the schedule nothing of this applies, and nothing asks about it.
+  workflow('');
+  pull('docs');
+  scheduled({ ...failure, head_sha: 'd'.repeat(40) });
+  writeFileSync(join(cwd, 'requests'), '');
+  const before = release();
+  assert.equal(before.status, 0, before.output);
+  assert.doesNotMatch(readFileSync(join(cwd, 'requests'), 'utf8'), /event=schedule|compare/);
 });

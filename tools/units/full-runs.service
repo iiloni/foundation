@@ -1,0 +1,13 @@
+[Unit]
+Description=Look after the scheduled full runs on main
+OnFailure=full-runs-failed.service
+
+[Service]
+Type=oneshot
+# CONFIG and ALERT_THREAD, from the private orchestrator repo.
+EnvironmentFile=%h/.config/foundation/full-runs.env
+WorkingDirectory=%h/Development/personal/foundation
+ExecStart=/usr/bin/node tools/watch-full-runs.ts --config ${CONFIG}
+TimeoutStartSec=10min
+MemoryMax=1G
+Nice=10
