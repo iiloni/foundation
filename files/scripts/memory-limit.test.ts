@@ -125,6 +125,44 @@ test('leaves what looks like a variable in the command alone', (t) => {
   assert.equal(stdout, `$HOME \${HOME} a$$b\n`);
 });
 
+test('stops with what it was started from, whatever that is called', async (t) => {
+  if (!needsScopes(t)) return;
+  const unit = `acme\\x2dtest-${process.pid}.scope`;
+  const script = `${setup} run_with_memory_limit 64M bash -c 'echo started; exec sleep 20'`;
+  const args = ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`];
+  const child = spawn('systemd-run', [...args, 'bash', '--norc', '-c', script, library], {
+    env: environment(),
+  });
+  // Only once the run is gone too, as it has the same output.
+  const closed = once(child, 'close');
+  await once(child.stdout, 'data');
+  const stopped = Date.now();
+  assert.equal(spawnSync('systemctl', ['--user', 'stop', unit]).status, 0);
+  await closed;
+  assert.ok(Date.now() - stopped < 15_000, 'the run went on without it');
+});
+
+// Pages of 4 KB.
+const getconf = (gb: number) => `[ "$1" = PAGE_SIZE ] && echo 4096 || echo ${(gb * 1024 ** 2) / 4}`;
+
+test('gives Node the heap it has without a limit', (t) => {
+  const big = stubs(t, { getconf: getconf(15) }).PATH;
+  const small = stubs(t, { getconf: getconf(14) }).PATH;
+  const show = `node_options ''; node_options '--no-warnings'`;
+  const heap = '--max-old-space-size=4096';
+  assert.equal(bash(show, { PATH: big }).stdout, `${heap}\n${heap} --no-warnings\n`);
+  assert.equal(bash(show, { PATH: small }).stdout, '\n--no-warnings\n');
+  const onGitHub = { PATH: big, GITHUB_ACTIONS: 'true' };
+  assert.equal(bash(show, onGitHub).stdout, '\n--no-warnings\n');
+  if (!needsScopes(t)) return;
+  const size = `'console.log(require("v8").getHeapStatistics().heap_size_limit / 1024 ** 2)'`;
+  const heapWith = (NODE_OPTIONS: string) =>
+    Number(bash(`run_with_memory_limit 1G node -e ${size}`, { PATH: big, NODE_OPTIONS }).stdout);
+  assert.ok(heapWith('') >= 4096);
+  // What is set already wins.
+  assert.ok(heapWith('--max-old-space-size=512') < 1024);
+});
+
 test('Ctrl+C ends the run', async (t) => {
   if (!needsScopes(t)) return;
   const script = `${setup} run_with_memory_limit 64M bash -c 'echo started; exec sleep 30'; echo on`;
@@ -183,6 +221,7 @@ test('gives Compose limits for the containers, except on GitHub', () => {
 // for a container that Linux ended, "stopped" for one that someone stopped, and "unreadable" for
 // one that is still there.
 const docker = `case "$*" in
+  *'printenv NODE_OPTIONS') [ -n "$SET" ] && echo "$SET" ;;
   *memory.events*) case $(cat "$STATE") in gone|stopped|unreadable) exit 1 ;; *) cat "$STATE" ;; esac ;;
   *'ps -aq app') echo id ;;
   inspect*) case $(cat "$STATE") in
@@ -216,7 +255,7 @@ for (const [name, before, after, status, expected] of [
   ],
 ] as const) {
   test(`reports ${name} in the container`, (t) => {
-    const { dir, PATH } = stubs(t, { docker });
+    const { dir, PATH } = stubs(t, { docker, getconf: getconf(14) });
     const STATE = join(dir, 'state');
     writeFileSync(STATE, `${before}\n`);
     const run = bash(`compose=(docker compose); run_in_app -e A=b app pnpm test 'two words'`, {
@@ -230,6 +269,26 @@ for (const [name, before, after, status, expected] of [
     assert.equal(run.status, status);
   });
 }
+
+test('gives Node in the container its heap, and keeps what is set there', (t) => {
+  const { dir, PATH } = stubs(t, { docker, getconf: getconf(32) });
+  const STATE = join(dir, 'state');
+  writeFileSync(STATE, '0 0\n');
+  const run = (SET: string) =>
+    bash('compose=(docker compose); run_in_app -e A=b app pnpm test', {
+      PATH,
+      STATE,
+      SET,
+      AFTER: '0 0',
+      STATUS: '0',
+    }).stdout;
+  const heap = '-e NODE_OPTIONS=--max-old-space-size=4096';
+  assert.equal(run(''), `compose exec -T ${heap} -e A=b app pnpm test\n`);
+  assert.equal(
+    run('--no-warnings'),
+    `compose exec -T ${heap} --no-warnings -e A=b app pnpm test\n`,
+  );
+});
 
 // An app passes 0 after a run in a container that is new.
 for (const [counts, expected] of [

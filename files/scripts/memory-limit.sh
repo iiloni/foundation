@@ -29,6 +29,18 @@ if [[ -z ${GITHUB_ACTIONS:-} ]]; then
     export ACME_DATABASE_MEMORY=${database_memory_gb}g ACME_DATABASE_MEMORY_SWAP=$((database_memory_gb + 1))g
 fi
 
+# Node takes a memory limit for the size of the machine, and halves its heap to 2 GB under these.
+# A process that needs more would fail long before the limit, with an error of its own. This prints
+# NODE_OPTIONS with the heap that Node has without a limit: 4 GB from 15 GB of memory. On a smaller
+# machine it is no more than 2 GB anyway. $1 is what is set already, which goes before this.
+node_options() {
+    local heap=''
+    if [[ -z ${GITHUB_ACTIONS:-} ]] && (($(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) >= 15 * 1024 ** 3)); then
+        heap=--max-old-space-size=4096
+    fi
+    echo "$heap${heap:+${1:+ }}$1"
+}
+
 # Runs a command on the host with at most $1 of memory (8G), or without a limit where systemd
 # cannot set one.
 run_with_memory_limit() {
@@ -44,7 +56,7 @@ run_with_memory_limit() {
     parent=$(cut -d: -f3 /proc/self/cgroup 2>/dev/null) || parent=''
     parent=${parent%/run} # The group below, for a run started from another.
     parent=${parent##*/}
-    [[ $parent != *.scope && $parent != *.service ]] || scope+=(-p "PartOf=$parent")
+    [[ $parent != *.scope && $parent != *.service ]] || scope+=(-p "PartOf=${parent//\\/\\\\}") # It unescapes the name.
     if [[ -n ${GITHUB_ACTIONS:-} ]] || ! "${scope[@]}" true 2>/dev/null; then
         "$@"
         return
@@ -53,7 +65,7 @@ run_with_memory_limit() {
     # Linux may end any process under the limit, not just the one that grew. So the limit is on a
     # group for the command alone, beside the one that this shell moves to.
     # shellcheck disable=SC2016 # Expanded by the inner shell.
-    "${scope[@]}" bash -c '
+    NODE_OPTIONS=$(node_options "${NODE_OPTIONS:-}") "${scope[@]}" bash -c '
         limit=$1 swap_limit=$2
         shift 2
         scope=$(</proc/self/cgroup)
@@ -124,9 +136,11 @@ explain_app_memory() {
 # Runs a command in the app's container, as `docker compose exec -T` with the same arguments,
 # and says so if running out of memory is why it failed.
 run_in_app() {
-    local kills status=0
+    local kills options status=0
     kills=$(app_memory_kills) || kills=
-    "${compose[@]}" exec -T "$@" || status=$?
+    options=$("${compose[@]}" exec -T app printenv NODE_OPTIONS 2>/dev/null) || options=
+    options=$(node_options "$options")
+    "${compose[@]}" exec -T ${options:+-e "NODE_OPTIONS=$options"} "$@" || status=$?
     [[ $status == 0 ]] || explain_app_memory "$kills"
     return "$status"
 }
