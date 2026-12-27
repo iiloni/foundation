@@ -15,9 +15,21 @@ const shareSchema = z.object({
   specs: z.array(z.string()),
 });
 export type Share = z.infer<typeof shareSchema>;
+const plannedSchema = shareSchema.extend({
+  /** How often a test runs on it in all, with those that turn out to be skipped. */
+  runs: z.number(),
+});
+export type PlannedShare = z.infer<typeof plannedSchema>;
 
 const MAX_MACHINES = 4;
 const MAX_REPEATS = 200;
+/**
+ * Playwright writes its reports only at the end, so it has to end before its job does. This
+ * belongs with the `timeout-minutes: 60` of the job `run` in each app's `e2e.yml`: change both
+ * together. The 10 minutes between them are for setting up, which takes about 2, and for saving
+ * the reports.
+ */
+const PLAYWRIGHT_MINUTES = 50;
 const layouts: Record<string, string[]> = {
   desktop: ['desktop'],
   android: ['android'],
@@ -66,7 +78,9 @@ export function selection(specs: string[], name: string, layout: string) {
 
 const suiteSchema = z.object({
   file: z.string(),
-  specs: z.array(z.object({ tests: z.array(z.object({ status: z.string() })) })),
+  specs: z.array(
+    z.object({ tests: z.array(z.object({ status: z.string(), expectedStatus: z.string() })) }),
+  ),
   get suites() {
     return z.array(suiteSchema).optional();
   },
@@ -84,46 +98,73 @@ const reportSchema = z.object({
   }),
 });
 
-/** Tests per file in a report, without those that were skipped if `ran` is set. */
-export function countTests(suites: Suite[], ran = false, counts = new Map<string, number>()) {
-  for (const suite of suites) {
-    for (const { tests } of suite.specs) {
+/** A suite of which no more is known than what `T` says of its tests. */
+type SuiteOf<T> = { file: string; specs: { tests: T[] }[]; suites?: SuiteOf<T>[] };
+
+const testsIn = <T>({ specs, suites = [] }: SuiteOf<T>): T[] => [
+  ...specs.flatMap(({ tests }) => tests),
+  ...suites.flatMap((suite) => testsIn(suite)),
+];
+
+/**
+ * Tests per spec in a report, without those that were skipped if `ran` is set. Only the suites at
+ * the top are specs: one inside them names the file it is written in, which can be a helper.
+ */
+export function countTests(suites: SuiteOf<{ status: string }>[], ran = false) {
+  return new Map(
+    suites.map((suite) => {
+      const tests = testsIn(suite);
       const counted = ran ? tests.filter((test) => test.status !== 'skipped') : tests;
-      counts.set(suite.file, (counts.get(suite.file) ?? 0) + counted.length);
-    }
-    countTests(suite.suites ?? [], ran, counts);
-  }
-  return counts;
+      return [suite.file, counted.length];
+    }),
+  );
+}
+
+/**
+ * How many of the planned runs were skipped on purpose, and how many never came to run. Playwright
+ * calls both skipped, but expects it only of the first.
+ */
+export function countSkipped(suites: Suite[], planned: number) {
+  const tests = suites.flatMap((suite) => testsIn(suite));
+  const notRun = tests.filter((test) => test.status === 'skipped');
+  const skipped = notRun.filter((test) => test.expectedStatus === 'skipped').length;
+  const absent = Math.max(planned - tests.length, 0);
+  return { skipped, missing: absent + notRun.length - skipped };
 }
 
 /**
  * Divides the repeats or the files, whichever leaves the busiest machine with less to do.
  * Playwright's own `--shard` never splits a file and can leave a machine with nothing to run.
  */
-export function divide(tests: Map<string, number>, repeat: number, machines: number): Share[] {
+export function divide(
+  tests: Map<string, number>,
+  repeat: number,
+  machines: number,
+): PlannedShare[] {
   const specs = [...tests.keys()];
   const total = [...tests.values()].reduce((sum, count) => sum + count, 0);
 
   const parts = Math.min(machines, repeat);
-  const byRepeats = Array.from({ length: parts }, (_, index) => ({
-    number: index + 1,
-    repeat: Math.floor(repeat / parts) + (index < repeat % parts ? 1 : 0),
-    specs,
-  }));
+  const byRepeats = Array.from({ length: parts }, (_, index) => {
+    const own = Math.floor(repeat / parts) + (index < repeat % parts ? 1 : 0);
+    return { number: index + 1, repeat: own, specs, runs: own * total };
+  });
 
   const byFiles = Array.from({ length: Math.min(machines, specs.length) }, (_, index) => ({
-    share: { number: index + 1, repeat, specs: [] as string[] },
-    load: 0,
+    number: index + 1,
+    repeat,
+    specs: [] as string[],
+    runs: 0,
   }));
   // The largest file first, each to the machine with the least to do.
   for (const [spec, count] of [...tests].sort((a, b) => b[1] - a[1])) {
-    const least = byFiles.reduce((a, b) => (b.load < a.load ? b : a));
-    least.share.specs.push(spec);
-    least.load += count * repeat;
+    const least = byFiles.reduce((a, b) => (b.runs < a.runs ? b : a));
+    least.specs.push(spec);
+    least.runs += count * repeat;
   }
 
-  const busiest = Math.max(...byFiles.map(({ load }) => load));
-  return byRepeats[0].repeat * total <= busiest ? byRepeats : byFiles.map(({ share }) => share);
+  const busiest = Math.max(...byFiles.map(({ runs }) => runs));
+  return byRepeats[0].runs <= busiest ? byRepeats : byFiles;
 }
 
 export function runArguments(share: Share, name: string, layout: string, workers: string) {
@@ -135,6 +176,8 @@ export function runArguments(share: Share, name: string, layout: string, workers
     // CI, so here every run records one, kept when the test fails.
     '--retries=0',
     '--trace=retain-on-failure',
+    // Fails the run, as the job's own limit would.
+    `--global-timeout=${PLAYWRIGHT_MINUTES * 60_000}`,
     '--reporter=list,github,html,json',
   ];
 }
@@ -180,7 +223,7 @@ function plan(env: Env) {
 
 function run(env: Env) {
   const { specs, name, layout } = readInputs(env, existsSync);
-  const share = shareSchema.parse(JSON.parse(env.SHARE ?? ''));
+  const share = plannedSchema.parse(JSON.parse(env.SHARE ?? ''));
   const results = join(process.cwd(), 'playwright-report', 'results.json');
   const { status } = spawnSync(
     './scripts/dev.sh',
@@ -191,20 +234,28 @@ function run(env: Env) {
     },
   );
   process.exitCode = status ?? 1;
-  if (!existsSync(results)) return;
+  if (!existsSync(results)) {
+    if (status === 0) throw new Error('Playwright left no report, so nothing shows what ran.');
+    return;
+  }
   const { stats, suites } = reportSchema.parse(JSON.parse(readFileSync(results, 'utf8')));
   const ran = stats.expected + stats.unexpected + stats.flaky;
-  const summary = `Machine ${share.number}: ${ran} runs, ${stats.unexpected} failed, ${stats.skipped} skipped`;
+  const { skipped, missing } = countSkipped(suites, share.runs);
+  const summary = `Machine ${share.number}: ${ran} runs, ${stats.unexpected} failed, ${skipped} skipped, ${missing} never ran`;
   console.log(summary);
   output(env.GITHUB_STEP_SUMMARY, summary);
   // Left unset when all were skipped: the last job asks for one machine that ran some.
   if (ran) output(env.GITHUB_OUTPUT, 'ran=true');
+  // After a failure Playwright may well leave tests out, and says so itself.
+  if (status === 0 && missing) {
+    throw new Error(`${missing} of the ${share.runs} planned runs never ran.`);
+  }
   // Listing counts skipped tests, so only now is it known that a named spec never ran. A name
   // alone may well match a file that this layout skips.
   const counts = countTests(suites, true);
-  const skipped = share.specs.filter((spec) => specs.includes(spec) && !counts.get(spec));
-  if (status === 0 && skipped.length) {
-    throw new Error(`Every chosen test in ${skipped.join(', ')} is skipped on this layout.`);
+  const idle = share.specs.filter((spec) => specs.includes(spec) && !counts.get(spec));
+  if (status === 0 && idle.length) {
+    throw new Error(`Every chosen test in ${idle.join(', ')} is skipped on this layout.`);
   }
 }
 

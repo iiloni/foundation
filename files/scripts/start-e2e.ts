@@ -4,7 +4,7 @@
 // It works on the repo it is called from, and needs no dependencies.
 import { execFile } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 
 /** Jobs that GitHub runs at once, over all of the owner's repos. */
@@ -18,6 +18,10 @@ const WAIT_AT_MOST = 60 * 60_000;
 
 /** For each request, so that one that hangs can't hold up the start. */
 const REQUEST_LIMIT = 20_000;
+/** For the start itself. Giving up on it early leaves open whether there is a run. */
+const START_LIMIT = 2 * 60_000;
+/** What GitHub asks for when it refuses many requests at once and names no time. */
+const SHORT_REFUSAL = 60_000;
 // All agents share GitHub's limit of 5,000 requests an hour, so a look asks for little:
 /** Repos without a push for this long are left out. */
 const QUIET_AFTER = 7 * 24 * 60 * 60_000;
@@ -36,13 +40,15 @@ const HELP = `Starts chosen end-to-end tests on GitHub and prints the link of th
   node scripts/start-e2e.ts -f specs='e2e/a.spec.ts e2e/b.spec.ts'
   node scripts/start-e2e.ts -f specs=e2e/a.spec.ts -f repeat=20
 
+It first checks the inputs, as far as the branch's e2e.yml tells what they may be.
 With a "repeat" above 1 it waits, for ${WAIT_AT_MOST / 60_000} minutes at most, until GitHub has room.
-If GitHub refuses the start because all agents together have asked too much, repeats try once
-more when that limit resets, up to an hour later. Anything else fails at once.
+If GitHub refuses the start because all agents together have asked too much, repeats wait until
+it takes requests again, up to an hour, then for room as before, and try once more. Anything
+else fails at once. If it says that the run may have started, look before you start it again.
 AGENTS: RUN REPEATS IN THE BACKGROUND, or the wait blocks you.
 The run takes the newest commit that is on GitHub when it starts.`;
 
-export type Run = (command: string, args: string[]) => Promise<string>;
+export type Run = (command: string, args: string[], limit?: number) => Promise<string>;
 export type Api = {
   get: (path: string) => Promise<unknown>;
   query: (query: string, variables: object) => Promise<unknown>;
@@ -59,10 +65,10 @@ const realClock: Clock = {
   log: (line) => console.error(line),
 };
 
-/** Runs a command, for at most `limit` ms. */
+/** Runs a command, for at most `usual` ms unless it is given a limit of its own. */
 export const runner =
-  (limit = REQUEST_LIMIT): Run =>
-  async (command, args) => {
+  (usual = REQUEST_LIMIT): Run =>
+  async (command, args, limit = usual) => {
     try {
       const { stdout } = await promisify(execFile)(command, args, {
         encoding: 'utf8',
@@ -204,30 +210,116 @@ export async function waitForRoom(count: () => Promise<number>, { now, sleep, lo
   }
 }
 
-/** When GitHub takes requests again, by its answer to one like the one it refused. */
-async function limitResets(run: Run) {
+/**
+ * When GitHub takes requests again, by its answer to one like the one it refused. It has a limit
+ * per hour, and a second one for many requests at once that is over within minutes.
+ */
+async function limitResets(run: Run, now: number) {
   const workflow = 'repos/{owner}/{repo}/actions/workflows/e2e.yml';
   const answer = await run('gh', ['api', '--include', workflow]).catch((error) => error.cause);
   // An answer that is not a refusal counts another hour than the one that is used up.
   if (!/^HTTP\S* (403|429)/.test(String(answer))) return undefined;
-  const seconds = String(answer).match(/^x-ratelimit-reset: (\d+)/im)?.[1];
-  return seconds && Number(seconds) * 1000;
+  const header = (name: string) => String(answer).match(new RegExp(`^${name}: *(\\d+)`, 'im'))?.[1];
+  const wait = header('retry-after');
+  // Every answer says when the hour is over, also while it is not used up.
+  const reset = header('x-ratelimit-remaining') === '0' && header('x-ratelimit-reset');
+  if (!wait && !reset) return now + SHORT_REFUSAL;
+  return Math.max(wait ? now + Number(wait) * 1000 : 0, Number(reset || 0) * 1000);
 }
 
-/** Fails if GitHub doesn't have the newest commit of the branch here. */
+/** Fails if GitHub doesn't have the newest commit of the branch here. Returns the one it has. */
 export async function requirePushed(run: Run, branch: string) {
   const ref = `refs/heads/${branch}`;
   const [remote] = (await run('git', ['ls-remote', 'origin', ref])).split(/\s/);
   if (!remote) throw new Error(`The branch ${branch} is not on GitHub. Push it first.`);
   const local = await run('git', ['for-each-ref', '--format=%(objectname)', ref]);
-  if (!local || local === remote) return;
+  if (!local || local === remote) return remote;
   // Someone else may have pushed since. Then the commit here is still part of what is there.
   await run('git', ['fetch', '--quiet', 'origin', ref]);
   const missing = await run('git', ['rev-list', '--count', local, `^${remote}`]);
   if (missing !== '0') {
     throw new Error(`The newest commit of ${branch} is not on GitHub. Push it first.`);
   }
+  return remote;
 }
+
+/** The lines inside the first `key:` that has a line of its own. */
+function block(lines: string[], key: string) {
+  const start = lines.findIndex((line) => new RegExp(`^ *${key}: *(#.*)?$`).test(line));
+  if (start < 0) return [];
+  const depth = lines[start].search(/\S/);
+  const inside = lines.slice(start + 1).filter((line) => /^ *[^\s#]/.test(line));
+  const end = inside.findIndex((line) => line.search(/\S/) <= depth);
+  return end < 0 ? inside : inside.slice(0, end);
+}
+
+/**
+ * The inputs that a workflow takes, with their defaults. It reads YAML as these files are usually
+ * written, and returns nothing if this one is written in another way.
+ */
+export function workflowInputs(workflow: string) {
+  const lines = block(block(workflow.split(/\r?\n/), 'workflow_dispatch'), 'inputs');
+  const depth = lines[0]?.search(/\S/);
+  const inputs = new Map<string, string>();
+  for (const line of lines.filter((each) => each.search(/\S/) === depth)) {
+    const name = line.match(/^ *([\w-]+): *(#.*)?$/)?.[1];
+    if (!name) return undefined;
+    const own = block(lines, name);
+    const setting = own
+      .filter((each) => each.search(/\S/) === own[0].search(/\S/))
+      .map((each) => each.match(/^ *default: *(?:'([^']*)'|"([^"]*)"|([^#]*?)) *(?:#.*)?$/))
+      .find(Boolean);
+    inputs.set(name, setting?.[1] ?? setting?.[2] ?? setting?.[3] ?? '');
+  }
+  return inputs.size ? inputs : undefined;
+}
+
+/**
+ * Fails if GitHub would refuse the inputs, or the run would end at once because of them: nobody
+ * should wait an hour for that. What the inputs mean is known only for a workflow that hands them
+ * to the same chosen-e2e.ts as here. All others only have their names checked, and what can't be
+ * read is let through.
+ */
+export async function checkInputs(run: Run, commit: string, given: Record<string, string>) {
+  const show = () => run('git', ['show', `${commit}:.github/workflows/e2e.yml`]);
+  const workflow = await show()
+    // A branch that is only on GitHub.
+    .catch(() => run('git', ['fetch', '--quiet', 'origin', commit]).then(show))
+    .catch(() => '');
+  const inputs = workflowInputs(workflow);
+  if (!inputs) return;
+  const unknown = Object.keys(given).filter((name) => !inputs.has(name));
+  if (unknown.length) {
+    throw new Error(
+      `e2e.yml has no input ${unknown.join(', ')} on that branch, only ${[...inputs.keys()].join(', ')}.`,
+    );
+  }
+  const known = ['specs', 'name', 'layout', 'repeat', 'machines'];
+  if (!/\bscripts\/chosen-e2e\.ts plan\b/.test(workflow)) return;
+  if (!known.every((name) => inputs.has(name))) return;
+  const own = fileURLToPath(new URL('./chosen-e2e.ts', import.meta.url));
+  const [theirs, ours] = await Promise.all([
+    run('git', ['rev-parse', `${commit}:scripts/chosen-e2e.ts`]).catch(() => undefined),
+    run('git', ['hash-object', own]).catch(() => undefined),
+  ]);
+  if (!theirs || theirs !== ours) return;
+  // It needs a package, which may not be installed here. GitHub then finds what is wrong.
+  const script = await import('./chosen-e2e.ts').catch(() => undefined);
+  const files = await run('git', ['ls-tree', '-r', '--full-tree', '--name-only', commit, 'e2e/'])
+    .then((list) => new Set(list.split('\n')))
+    .catch(() => undefined);
+  if (!script || !files) return;
+  const values = Object.entries({ ...Object.fromEntries(inputs), ...given });
+  const env = Object.fromEntries(values.map(([name, value]) => [name.toUpperCase(), value]));
+  script.readInputs(env, (path) => files.has(path));
+}
+
+/** Failures of `gh` after which there is no run: GitHub refused it, or never heard of it. */
+const NOT_STARTED =
+  /HTTP 4\d\d|rate limit|connection refused|no such host|error connecting to|gh auth login|ENOENT/i;
+
+/** The start failed in a way that leaves open whether GitHub had already accepted it. */
+class MayHaveStarted extends Error {}
 
 /** Starts the run that `args` asks for and returns its link, if `gh` tells it. */
 export async function start(
@@ -248,30 +340,52 @@ export async function start(
   if (bad !== undefined) throw new Error(`"${bad}" is not an input such as repeat=20.`);
   const branch = values.ref ?? (await run('git', ['branch', '--show-current']));
   if (!branch) throw new Error('No branch is checked out here. Name one with --ref.');
-  await requirePushed(run, branch);
+  const commit = await requirePushed(run, branch);
+  // Of an input given twice, the last one counts, as for `gh`.
+  const given = Object.fromEntries(
+    inputs.map((input) => [
+      input.slice(0, input.indexOf('=')),
+      input.slice(input.indexOf('=') + 1),
+    ]),
+  );
+  await checkInputs(run, commit, given);
 
-  const repeat = inputs.findLast((input) => input.startsWith('repeat='))?.slice('repeat='.length);
-  const repeats = Number(repeat) > 1;
+  const repeats = Number(given.repeat) > 1;
   if (repeats) await waitForRoom(count, clock);
 
   const fields = inputs.flatMap((input) => ['--raw-field', input]);
-  const ask = () => run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields]);
+  const look = `gh run list --workflow e2e.yml --branch ${branch}`;
+  const ask = () =>
+    run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields], START_LIMIT).catch(
+      (error) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (NOT_STARTED.test(reason)) throw error;
+        throw new MayHaveStarted(
+          `The run MAY HAVE STARTED: ${reason}. Look before you start it again, as it can take a minute to show up: ${look}`,
+        );
+      },
+    );
   const said = await ask().catch(async (error) => {
-    if (!/rate limit/i.test(String(error))) throw error;
-    const refused = "The run was NOT started: GitHub's limit of requests is used up.";
-    if (!repeats) throw new Error(`${refused} Try again later.`);
-    const reset = (await limitResets(run)) || clock.now() + LOOK_EVERY;
+    if (error instanceof MayHaveStarted || !/rate limit/i.test(String(error))) throw error;
+    const short = /secondary rate limit/i.test(String(error));
+    const refused = `The run was NOT started: ${short ? 'GitHub got too many requests at once' : "GitHub's limit of requests is used up"}.`;
+    if (!repeats) throw new Error(`${refused} Try again ${short ? 'in a few minutes' : 'later'}.`);
+    const reset =
+      (await limitResets(run, clock.now())) ?? clock.now() + (short ? SHORT_REFUSAL : LOOK_EVERY);
     // A little later, as clocks differ.
     const pause = Math.min(Math.max(reset - clock.now(), 0) + 10_000, WAIT_AT_MOST);
     clock.log(`${refused} Trying once more in ${Math.ceil(pause / 60_000)} min.`);
     await clock.sleep(pause);
+    // Others waited for the same moment.
+    await waitForRoom(count, clock);
     return ask().catch((again) => {
+      if (again instanceof MayHaveStarted) throw again;
       throw new Error(`The run was NOT started. ${again instanceof Error ? again.message : again}`);
     });
   });
   const link = said.match(/https:\S+\/actions\/runs\/\d+/)?.[0];
   if (!link) {
-    clock.log(`Started. For its link: gh run list --workflow e2e.yml --branch ${branch}`);
+    clock.log(`Started. For its link: ${look}`);
   }
   return link;
 }

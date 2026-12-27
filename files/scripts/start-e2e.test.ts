@@ -1,12 +1,31 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { type TestContext, test } from 'node:test';
-import { type Api, countJobs, github, type Run, runner, start, waitForRoom } from './start-e2e.ts';
+import {
+  type Api,
+  countJobs,
+  github,
+  type Run,
+  runner,
+  start,
+  waitForRoom,
+  workflowInputs,
+} from './start-e2e.ts';
 
 // No test reaches GitHub: `gh` is always a stand-in, and the remote is a directory.
 
@@ -248,8 +267,9 @@ function fixture(t: TestContext) {
     `#!/usr/bin/env bash\nprintf '%s\\0' "$@" >>"$FAKE_GH_LOG"\n[[ $1 == workflow ]] && echo "$FAKE_GH_SAYS"\n`,
   );
   chmodSync(join(dir, 'gh'), 0o755);
-  const cli = (args: string[], says = LINK) =>
-    spawnSync(process.execPath, [join(import.meta.dirname, 'start-e2e.ts'), ...args], {
+  const own = join(import.meta.dirname, 'start-e2e.ts');
+  const cli = (args: string[], says = LINK, script = own) =>
+    spawnSync(process.execPath, [script, ...args], {
       cwd: join(dir, 'work'),
       encoding: 'utf8',
       env: {
@@ -260,8 +280,57 @@ function fixture(t: TestContext) {
       },
     });
   const asked = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\0').slice(0, -1) : []);
-  return { dir, git, commit, cli, asked };
+  /** Pushes a branch with this workflow and one spec. */
+  const push = (
+    workflow: string,
+    script = readFileSync(join(import.meta.dirname, 'chosen-e2e.ts'), 'utf8'),
+  ) => {
+    for (const [path, text] of [
+      ['.github/workflows/e2e.yml', workflow],
+      ['scripts/chosen-e2e.ts', script],
+      ['e2e/a.spec.ts', ''],
+    ]) {
+      mkdirSync(join(dir, 'work', path, '..'), { recursive: true });
+      writeFileSync(join(dir, 'work', path), text);
+    }
+    git('add', '.');
+    commit();
+    git('push', '--quiet', 'origin', 'feature');
+  };
+  return { dir, git, commit, cli, asked, push };
 }
+
+const WORKFLOW = `name: Chosen
+on:
+  workflow_dispatch:
+    inputs:
+      # What to run.
+      specs:
+        description: Specs, such as e2e/a.spec.ts
+        default: ''
+      name:
+        default: ""
+
+      layout:
+        type: choice
+        options: [desktop, android, both]
+        default: desktop # the wide one
+      repeat:
+        default: '1'
+      machines:
+        type: choice
+        options:
+          - '1'
+          - '2'
+        default: '1'
+
+permissions:
+  contents: read
+jobs:
+  plan:
+    steps:
+      - run: node scripts/chosen-e2e.ts plan
+`;
 
 test('without repeats it counts nothing, and passes inputs on as they are', (t) => {
   const { cli, asked } = fixture(t);
@@ -387,4 +456,146 @@ test('asks only for what changed since the last look', async (t) => {
   changed = 2;
   assert.deepEqual(await get('a'), { changed: 2 });
   assert.deepEqual(statuses, [200, 304, 200]);
+});
+
+test('reads the inputs of a workflow and their defaults', () => {
+  const inputs = { specs: '', name: '', layout: 'desktop', repeat: '1', machines: '1' };
+  assert.deepEqual(Object.fromEntries(workflowInputs(WORKFLOW) ?? []), inputs);
+  for (const other of [
+    '',
+    'on: workflow_dispatch',
+    'on:\n  workflow_dispatch:\njobs:\n  inputs:\n    a:\n',
+    'on:\n  workflow_dispatch:\n    inputs: { specs: { default: x } }',
+    'on:\n  workflow_dispatch:\n    inputs:\n      a:\n      "b": { default: x }\n',
+  ]) {
+    assert.equal(workflowInputs(other), undefined, other);
+  }
+});
+
+test('mistakes in the inputs show up before the wait', (t) => {
+  const { cli, asked, push } = fixture(t);
+  push(WORKFLOW);
+  const repeats = ['-f', 'repeat=20'];
+  for (const [args, message] of [
+    [['-f', 'spec=e2e/a.spec.ts', ...repeats], /has no input spec on .* only specs, name, layout/],
+    [['-f', 'specs=e2e/a.spec.ts', '-f', 'repeat=201'], /repeat must be .* 1 to 200/],
+    [['-f', 'specs=e2e/a.spec.ts e2e/b.spec.ts', ...repeats], /e2e\/b\.spec\.ts does not exist/],
+    [['-f', 'specs=e2e/a.spec.ts', '-f', 'layout=phone', ...repeats], /layout must be/],
+    [repeats, /Give specs/],
+  ] as const) {
+    const result = cli([...args]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, message);
+  }
+  // Neither a count nor a start.
+  assert.deepEqual(asked(), []);
+  assert.equal(cli(['-f', 'specs=e2e/a.spec.ts']).stdout, `${LINK}\n`);
+});
+
+test('a branch that is only on GitHub has its inputs checked too', (t) => {
+  const { dir, git, cli, asked, push } = fixture(t);
+  // Pushed from another checkout, so this one doesn't have the commit.
+  const [work, other] = [join(dir, 'work'), join(dir, 'other')];
+  cpSync(work, other, { recursive: true });
+  push(WORKFLOW);
+  git('push', '--quiet', 'origin', 'feature:elsewhere');
+  rmSync(work, { recursive: true });
+  renameSync(other, work);
+  assert.throws(() => git('cat-file', '-e', 'origin/elsewhere'));
+  const result = cli(['--ref', 'elsewhere', '-f', 'specs=e2e/b.spec.ts']);
+  assert.match(result.stderr, /e2e\/b\.spec\.ts does not exist/);
+  assert.deepEqual(asked(), []);
+});
+
+test('inputs that mean something else elsewhere are let through', (t) => {
+  const { dir, cli, push } = fixture(t);
+  const odd = ['-f', 'specs=all', '-f', 'machines=9'];
+  // Another script reads them.
+  push(WORKFLOW.replace('chosen-e2e.ts', 'other.ts'));
+  assert.equal(cli(odd).stdout, `${LINK}\n`);
+  // The same script, but not all of its inputs.
+  push(WORKFLOW.replace(/ {6}repeat:\n.*\n/, ''));
+  assert.equal(cli(odd).stdout, `${LINK}\n`);
+  assert.match(cli(['-f', 'repeat=2']).stderr, /has no input repeat/);
+  push('on: { workflow_dispatch: { inputs: { specs: {} } } }');
+  assert.equal(cli(odd).stdout, `${LINK}\n`);
+  // The branch has a script with rules of its own.
+  push(WORKFLOW, '// Takes any number of machines.');
+  assert.equal(cli(odd).stdout, `${LINK}\n`);
+  // Without its packages, only the names are checked.
+  push(WORKFLOW);
+  for (const name of ['start-e2e.ts', 'chosen-e2e.ts']) {
+    cpSync(join(import.meta.dirname, name), join(dir, 'bare', name));
+  }
+  const bare = join(dir, 'bare', 'start-e2e.ts');
+  assert.equal(cli(odd, LINK, bare).stdout, `${LINK}\n`);
+  assert.match(cli(['-f', 'spec=x'], LINK, bare).stderr, /has no input spec/);
+});
+
+/** Starts repeats with a `gh` that fails with `failures` before it starts them. */
+async function startAgainst(failures: string[], answer = '', busy: number[] = [0], repeat = 2) {
+  const clock = fakeClock();
+  const { count, looks } = counts(...busy);
+  const limits: (number | undefined)[] = [];
+  const run: Run = async (command, args, limit) => {
+    if (command !== 'gh') return args[0] === 'ls-remote' ? 'abc\tref' : 'abc';
+    if (args[0] === 'api') throw new Error('gh api failed', { cause: answer });
+    limits.push(limit);
+    const failure = failures[limits.length - 1];
+    if (failure) throw new Error(failure);
+    return LINK;
+  };
+  const said = await start(['-f', `repeat=${repeat}`], run, count, clock).catch(String);
+  return { said, limits, looks: looks(), minutes: clock.minutes(), lines: clock.lines };
+}
+
+test('a start gets more time, and one without an answer may have worked', async () => {
+  const { limits } = await startAgainst([]);
+  assert.ok((limits[0] ?? 0) >= 60_000);
+  const limited = 'gh workflow failed: HTTP 403: API rate limit exceeded';
+  for (const lost of [
+    'gh workflow gave no answer within 120 seconds',
+    'gh workflow failed: HTTP 502: Bad Gateway',
+    'gh workflow failed: read tcp 10.0.0.1:5->10.0.0.2:443: read: connection timed out',
+    'gh workflow failed: http2: client connection lost',
+  ]) {
+    for (const failures of [[lost], [limited, lost]]) {
+      const { said } = await startAgainst(failures);
+      assert.match(
+        String(said),
+        /MAY HAVE STARTED: .* gh run list --workflow e2e\.yml --branch abc/,
+      );
+      assert.doesNotMatch(String(said), /NOT started/);
+    }
+  }
+  for (const refused of [
+    'gh workflow failed: HTTP 422: Unexpected inputs provided: ["timeout"]',
+    'gh workflow failed: error connecting to api.github.com',
+  ]) {
+    const { said } = await startAgainst([refused]);
+    assert.equal(said, `Error: ${refused}`);
+  }
+});
+
+test('after the limit resets, repeats look for room again', async () => {
+  const limited = 'HTTP 403: API rate limit exceeded';
+  const answer = 'HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: 1200\n';
+  const { said, looks, minutes } = await startAgainst([limited], answer, [0, 40, 0]);
+  assert.deepEqual([said, looks, Math.floor(minutes)], [LINK, 3, 25]);
+});
+
+test('a refusal of many requests at once is waited out, not the hour', async () => {
+  const short = 'HTTP 403: You have exceeded a secondary rate limit';
+  const wait = async (answer: string) => (await startAgainst([short], answer)).minutes * 60 - 10;
+  const hourly = 'X-Ratelimit-Remaining: 4000\nX-Ratelimit-Reset: 3000\n';
+  assert.equal(await wait(`HTTP/2.0 403 Forbidden\nRetry-After: 90\n${hourly}`), 90);
+  assert.equal(await wait(`HTTP/2.0 429 Too Many Requests\n${hourly}`), 60);
+  // It is over by the time of the second look.
+  assert.equal(await wait(`HTTP/2.0 200 OK\n${hourly}`), 60);
+  // The hour's requests are used up as well.
+  assert.equal(await wait(`HTTP/2.0 403 Forbidden\n${hourly.replace('4000', '0')}`), 3000);
+  const both = `Retry-After: 90\n${hourly.replace('4000', '0')}`;
+  assert.equal(await wait(`HTTP/2.0 403 Forbidden\n${both}`), 3000);
+  const { said } = await startAgainst([short], '', [0], 1);
+  assert.match(String(said), /NOT started: .* at once\. Try again in a few minutes/);
 });
