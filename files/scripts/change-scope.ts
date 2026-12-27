@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const documentation = [
@@ -128,6 +128,72 @@ function smallerPlan(changes: { status: string; path: string }[], find: Find): P
   return { scope: 'specs', specs: [...specs].sort() };
 }
 
+// What the `android build` job of ci.yml doesn't read, or reads only to bundle the web app. `check`
+// bundles it too, but for the dev channel alone: a fault in only another channel's bundle waits for
+// the full run on `main`. Anything else builds, also what nobody thought of.
+const besideAndroid = [
+  /^apps\/web\/src\/.+\.(tsx?|css|svg)$/,
+  /^apps\/server\/(src|drizzle)\//,
+  /^packages\/[\w-]+\/src\/.+\.ts$/,
+  /^e2e\//,
+  /^scripts\/[\w.-]+\.(sh|mjs)$/,
+  /^(Dockerfile|docker-compose[\w.]*\.yml|playwright\.config\.ts|\.env\.example)$/,
+  scriptTest,
+  gateScript,
+  agentSettings,
+  lock,
+];
+// What decides how that job builds. A file that one of these names itself is part of the build. A
+// script that the job in ci.yml starts would have to be added here.
+const androidSetup =
+  /^(apps\/web\/(package\.json|[\w.-]+\.config\.ts|android\/.+\.gradle)|scripts\/(build-channel|dev-server)\.ts)$/;
+
+/**
+ * Whether a PR has to build the Android app. Only `main`'s scheduled full run makes it safe not to,
+ * so without one every PR does, as do the `run e2e` label and every event but a PR.
+ */
+export function needsAndroid(
+  diff: string,
+  event: string,
+  forceFull: boolean,
+  scheduled: boolean,
+  find: Find = filesWith,
+) {
+  if (event !== 'pull_request' || forceFull || !scheduled) return true;
+  const changes = parseDiff(diff);
+  if (!changes) return true;
+  if (changes.some(({ status }) => status === 'D')) return true;
+  const paths = changes.map(({ path }) => path).filter((path) => !docsOnly([path]));
+  if (!paths.every((path) => matches(path, ...besideAndroid))) return true;
+  if (!paths.length) return false;
+  try {
+    // As in '../../scripts/dev-server.ts' or './dev-server'.
+    const named = paths.map((path) => {
+      const [stem, folder] = [basename(path).replace(/\.\w+$/, ''), basename(dirname(path))].map(
+        (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      );
+      return `(^|[^[:alnum:]_-])(${folder}|[.])/${stem}([^[:alnum:]_-]|$)`;
+    });
+    return find(named.join('|')).some((user) => androidSetup.test(user));
+  } catch (error) {
+    console.log(`Could not tell what the Android build uses, so it runs. ${error}`);
+    return true;
+  }
+}
+
+/** The changes in Git's `--name-status -z` output, or null if any of it is not as expected. */
+function parseDiff(diff: string) {
+  const fields = diff.split('\0');
+  if (fields.pop() !== '' || !fields.length || fields.length % 2) return null;
+  const changes: { status: string; path: string }[] = [];
+  for (let i = 0; i < fields.length; i += 2) {
+    const [status, path] = [fields[i], fields[i + 1]];
+    if (!path || /[\r\n]/.test(path) || !['A', 'M', 'D'].includes(status)) return null;
+    changes.push({ status, path });
+  }
+  return changes;
+}
+
 // Only plain, existing spec names go to Playwright. A deletion, rename, type change,
 // helper or unknown input takes the full suite, but for what `smallerPlan` knows on a PR of an app
 // with a scheduled full run. Git supplies both sides of a rename.
@@ -145,16 +211,10 @@ export function changeScope(
     const plan = changeScope(diff, event, false);
     return plan.scope === 'full' ? { scope: 'merged', specs: [] } : plan;
   }
-  const fields = diff.split('\0');
-  if (fields.pop() !== '' || !fields.length || fields.length % 2) return full;
-  const changes: { status: string; path: string }[] = [];
+  const changes = parseDiff(diff);
+  if (!changes) return full;
   const paths: string[] = [];
   const specs: string[] = [];
-  for (let i = 0; i < fields.length; i += 2) {
-    const [status, path] = [fields[i], fields[i + 1]];
-    if (!path || /[\r\n]/.test(path) || !['A', 'M', 'D'].includes(status)) return full;
-    changes.push({ status, path });
-  }
   if (scheduled) {
     try {
       const plan = smallerPlan(changes, find);
@@ -238,12 +298,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // A single squash can reuse the same plan its diff required on the PR.
   // Without a scheduled full run, the fallback for a fresh run on main remains full.
   const expected = singlePush ? changeScope(diff, 'pull_request', false, scheduled).scope : scope;
+  // Main reuses a PR without an Android build only if the same diff needs none here either.
+  const android = needsAndroid(diff, event, FORCE_FULL === 'true', scheduled);
+  const expectedAndroid = singlePush
+    ? needsAndroid(diff, 'pull_request', false, scheduled)
+    : android;
   console.log('CI scope:', scope, ...specs);
+  if (!android) console.log('No Android build: nothing that it uses has changed.');
   appendFileSync(
     GITHUB_OUTPUT!,
     [
       `scope=${scope}`,
       `expected=${expected}`,
+      // Only written when it is no, so that CI builds wherever the answer is missing.
+      ...(android ? [] : ['android=false']),
+      ...(expectedAndroid ? [] : ['expected_android=false']),
       `specs=${specs.join(' ')}`,
       `parent=${parent}`,
       `tree=${tree}`,

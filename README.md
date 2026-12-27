@@ -100,6 +100,23 @@ Postgres (`*.integration.test.ts`) or lies among the routes, a test or script th
 file names, and a deletion. Add a script to that list only if `check` tests it and a full run would
 not test it any further.
 
+A PR can also go without the Android build when it changes nothing that build uses (`needsAndroid` in
+`change-scope.ts`). This one needs a change to the app's `ci.yml` as well, and until then every PR
+builds as before:
+
+- the `reuse` job passes on the output `android`, and gives `pr-ci-reuse.ts` the output
+  `expected_android` as `EXPECTED_ANDROID`
+- `android-build` also needs `needs.reuse.outputs.android != 'false'`
+- the gate gets the output `android` as `BUILD_ANDROID`
+
+The rules list what may change without a build: the web app's source, the server, the browser tests,
+documentation, the stack's files and most scripts. Anything else builds, and so do a deletion, a file
+that the build's own setup names, such as an import of `vite.config.ts`, and the `run e2e` label. A
+script that the Android job itself starts has to be added to the rules. `check` still bundles the web
+app, but only for the dev channel, so a fault in just the stable or preview bundle shows in the next
+full run on `main`, which always builds. A release never takes a PR without an Android build for a
+full pass, and neither does a second approval of the same commit, which runs everything again.
+
 For releases, a full run has failed as soon as one of its jobs has failed or was cancelled, also while
 the others or the repeats still run. A skipped job alone does not count.
 

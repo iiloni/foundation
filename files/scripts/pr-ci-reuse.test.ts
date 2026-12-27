@@ -199,8 +199,9 @@ async function mainRun(
   jobs: unknown = [gate, ...fullJobs()],
   expected: Parameters<typeof reusableMainRun>[3] = 'full',
   draftJobs = fullJobs(),
+  android?: boolean,
 ) {
-  return reusableMainRun(mergeSha, parent, tree, expected, async (endpoint) => {
+  const read = async (endpoint: string) => {
     switch (endpoint) {
       case `commits/${mergeSha}/pulls`:
         return pulls;
@@ -213,7 +214,8 @@ async function mainRun(
       default:
         assert.fail(endpoint);
     }
-  });
+  };
+  return reusableMainRun(mergeSha, parent, tree, expected, read, android);
 }
 
 test('main reuses a successful approval for this squash, tested base and tree', async () => {
@@ -346,4 +348,46 @@ test('even a successful full gate must prove a complete test run on the merge co
   assert.equal(await mainRun([pr], runs, reused, 'full', fullJobs().slice(0, -1)), null);
   assert.equal(await mainRun([pr], [approved], reused), null);
   assert.equal(await mainRun([pr], [approved, run(20, { head_sha: tree })], reused), null);
+});
+
+test('only a merge that needs no Android build itself reuses a PR without one', async () => {
+  for (const scope of ['full', 'web'] as const) {
+    const marker = { ...gate, steps: [result(`${prefix} using ${scope} at ${mergeSha}`)] };
+    const reuse = (build: string | null, android?: boolean, others = 'success') =>
+      mainRun(
+        [pr],
+        [approved],
+        [
+          marker,
+          ...fullJobs()
+            .filter((job) => job.name !== 'android build')
+            .map((job) => (job.name === 'e2e (android)' ? { ...job, conclusion: others } : job)),
+          ...(build ? [result('android build', build)] : []),
+        ],
+        scope,
+        fullJobs(),
+        android,
+      );
+    assert.equal(await reuse('skipped', false), 23, scope);
+    assert.equal(await reuse('success', false), 23, scope);
+    // Releases ask without saying anything about Android.
+    assert.equal(await reuse('skipped'), null, scope);
+    assert.equal(await reuse('skipped', true), null, scope);
+    for (const build of ['failure', 'cancelled', null]) {
+      assert.equal(await reuse(build, false), null, `${scope} ${build}`);
+    }
+    assert.equal(await reuse('skipped', false, 'skipped'), null, scope);
+  }
+  const native = { ...gate, steps: [result(`${prefix} using native at ${mergeSha}`)] };
+  const jobs = [native, result('check'), result('android build', 'skipped')];
+  assert.equal(await mainRun([pr], [approved], jobs, 'native'), null);
+});
+
+test('a run without an Android build is not a full pass for a later approval', async () => {
+  const jobs = fullJobs().map((job) =>
+    job.name === 'android build' ? { ...job, conclusion: 'skipped' } : job,
+  );
+  const runs = { workflow_runs: [run(40), run(30)] };
+  const read = async (id: number) => ({ jobs: id === 40 ? jobs : fullJobs() });
+  assert.equal(await reusablePrRun(request, runs, read), null);
 });
