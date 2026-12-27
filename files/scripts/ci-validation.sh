@@ -74,7 +74,8 @@ else
         [[ "${NATIVE_RESULT:-}" == success ]] || fail 'Native Android builds must pass; skipped or cancelled builds do not count.'
     fi
     if [[ "$SCOPE" == docs ]]; then
-        passed='Checks passed; E2E is not required for a documentation-only change'
+        # Also the scope of a change that only `check` tests, such as a unit test (change-scope.ts).
+        passed='Checks passed. Nothing else tests this kind of change; likewise, E2E is not required for a documentation-only change'
     elif [[ "$SCOPE" == merged ]]; then
         passed='Checks passed (not a full pass: the rest waits for the scheduled run on main)'
     elif [[ "$SCOPE" == native ]]; then

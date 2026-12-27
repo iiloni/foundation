@@ -86,6 +86,20 @@ workflows have to change in the same PR:
 
 Throw's `ci.yml` is the example, and an app's `docs/ci.md` says what runs when.
 
+The same key gives a PR that changes nothing the app is made of a smaller plan, with no other change
+to the app's workflows (`smallerPlan` in `change-scope.ts`). Its `docs/ci.md` has to say so. In an app
+without a `schedule` every PR keeps the plan it had.
+
+| A PR that changes only | Runs |
+| --- | --- |
+| Documentation, `.claude/`, `foundation.json`, unit tests, and the release and gate scripts listed in `change-scope.ts` | `check` |
+| Browser test helpers directly in `e2e/`, with or without specs and the files above other than unit tests, if that comes to at most 8 specs | `check`, except the packages' unit tests and builds, and those specs |
+
+Anything else keeps the plan it had, and one such file is enough. So do a unit test that needs
+Postgres (`*.integration.test.ts`) or lies among the routes, a test or script that any other kind of
+file names, and a deletion. Add a script to that list only if `check` tests it and a full run would
+not test it any further.
+
 For releases, a full run has failed as soon as one of its jobs has failed or was cancelled, also while
 the others or the repeats still run. A skipped job alone does not count.
 
