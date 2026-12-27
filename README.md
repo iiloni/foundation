@@ -62,7 +62,11 @@ They run on the development server, where the apps' checkouts sit beside this on
 
 - `node tools/rollout.ts [--app <slug>] [--dry-run]` opens or refreshes one sync PR per app that is
   behind. These PRs have a standing approval to merge when the app's CI passes, so the tool refuses
-  to open one that changes anything but shared files.
+  to open one that changes anything but shared files. A new PR gets its labels one at a time, each
+  after the CI run of the step before is listed, because GitHub counts `validation` only from the
+  newest run and a skipped one could otherwise take its place. That should take under a minute per
+  app. If the newest run still doesn't count, or no run appears, the tool says so and exits with an
+  error. Running it again is safe and finishes a PR that is missing labels.
 - `node tools/port-check.ts [--since <date>] [--save]` lists fixes merged in one app whose file also
   exists in a sibling, for the code that is not shared.
 - `node tools/watch-full-runs.ts --config <file> [--status]` looks after the scheduled full runs on
