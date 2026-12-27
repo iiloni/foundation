@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import {
+  describeTest,
   type FailedTest,
   failedTests,
   MOST_TESTS,
@@ -15,10 +16,11 @@ import {
 
 const failure: FailedTest = {
   project: 'desktop',
+  spec: 'board (old).spec.ts',
   file: 'board (old).spec.ts',
   line: 4,
   column: 3,
-  title: 'group › odd › moves a "card"',
+  titles: ['group › odd', 'moves a "card"'],
 };
 
 /** A report as Playwright 1.6x writes it, with one entry per repeat of a test. */
@@ -69,12 +71,52 @@ test('only ten counted passes are a pass', () => {
   }
 });
 
-test('Playwright gets the exact place, without retries', () => {
+test('Playwright gets the exact test, without retries', () => {
   const [path, ...options] = playwrightArguments(failure);
-  assert.equal(path, '/board \\(old\\)\\.spec\\.ts$:4:3');
+  assert.equal(path, '/board \\(old\\)\\.spec\\.ts$');
   assert.ok(options.includes('--project=desktop'));
   assert.ok(options.includes('--retries=0'));
   assert.ok(options.includes(`--repeat-each=${REPEATS}`));
+
+  // Playwright joins the project, the file, every title and then the tags.
+  const chosen = (test: FailedTest, searched: string) => {
+    const grep = playwrightArguments(test).find((option) => option.startsWith('--grep='));
+    return new RegExp(grep?.slice('--grep='.length) ?? '', 'i').test(searched);
+  };
+  const searched = 'desktop board (old).spec.ts group › odd moves a "card"';
+  assert.ok(chosen(failure, searched));
+  assert.ok(chosen(failure, `${searched} @api @alone`));
+  // Tests written in a loop share a place, and one's title can begin or end like another's.
+  assert.ok(!chosen(failure, `${searched} twice`));
+  assert.ok(!chosen(failure, 'desktop board (old).spec.ts group › odd again moves a "card"'));
+  // Playwright leaves out a group without a title.
+  assert.ok(chosen({ ...failure, titles: ['', ...failure.titles] }, searched));
+});
+
+test('a test written in a helper is repeated in the spec that ran it', () => {
+  const inHelper = (spec: string, status: string) => {
+    const { suites } = report([{ status }]);
+    return { suites: suites.map((suite) => ({ ...suite, title: spec })) };
+  };
+  const failed = failedTests([
+    inHelper('bar.spec.ts', 'unexpected'),
+    inHelper('shell.spec.ts', 'unexpected'),
+  ]);
+  assert.deepEqual(
+    failed.map(({ spec, file }) => [spec, file]),
+    [
+      ['bar.spec.ts', failure.file],
+      ['shell.spec.ts', failure.file],
+    ],
+  );
+  assert.equal(
+    describeTest(failed[1]),
+    '[desktop] shell.spec.ts › board (old).spec.ts:4 › group › odd › moves a "card"',
+  );
+  assert.equal(playwrightArguments(failed[1])[0], '/shell\\.spec\\.ts$');
+  // The same helper's passes in another spec don't count.
+  const passes = report(times(REPEATS));
+  assert.equal(passedEveryTime(failed[1], 0, passes), false);
 });
 
 /** Runs the script in an app whose `dev.sh` writes the given report. */
