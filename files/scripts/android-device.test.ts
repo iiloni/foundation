@@ -23,6 +23,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const library = join(import.meta.dirname, 'android-device.sh');
 
+// How long the script may take in a test, in milliseconds. One that hangs fails its test.
+const limit = 40_000;
+
 // Logs each call with the device it goes to, and never reaches a real one.
 const fakeAdb = `#!/usr/bin/env bash
 [[ $1 == help ]] || echo "\${ANDROID_SERIAL:-none} $*" >>"$FAKE_ADB/log"
@@ -110,6 +113,8 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
     const result = spawnSync('bash', ['--norc', '-c', script(body), 'dev.sh', target], {
       encoding: 'utf8',
       env: { ...env(serial), ...extra },
+      timeout: limit,
+      killSignal: 'SIGKILL',
     });
     assert.ifError(result.error);
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
@@ -146,10 +151,25 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
           child.stdin.write(key);
         });
       }
-      const [status] = await once(child, 'close');
+      const [status] = await inTime(once(child, 'close'), () => {
+        child.kill('SIGKILL');
+        return output;
+      });
       return { status, output: output.replaceAll('\r', '') };
     },
   };
+}
+
+/** Fails if `done` takes longer than a script may, with what `stop` says after ending it. */
+async function inTime<T>(done: Promise<T>, stop: () => string) {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`still running after ${limit / 1000} seconds: ${stop()}`)),
+      limit,
+    );
+  });
+  return Promise.race([done, late]).finally(() => clearTimeout(timer));
 }
 
 // Node cannot open a terminal itself. The apps' containers have `script` but no Python, and the
@@ -655,6 +675,22 @@ function emulatorFixture(t: TestContext) {
     return { root, home: at('cache/acme-emulator', `acme-${id.stdout.toString().trim()}`) };
   }
 
+  // Everything that a test started here, by the variable that only those have.
+  const processes = () =>
+    readdirSync('/proc').filter((pid) => {
+      try {
+        return (
+          /^\d+$/.test(pid) &&
+          readFileSync(join('/proc', pid, 'environ'), 'utf8')
+            .split('\0')
+            .includes(`FAKE=${dir}`)
+        );
+      } catch {
+        return false; // Another user's, or gone.
+      }
+    });
+  const commands: ReturnType<typeof spawn>[] = [];
+
   function run({ root }: Checkout, command: string, setup = '') {
     const script = `set -euo pipefail
 for file in turn-queue memory-limit android-device; do source "$0/scripts/$file.sh"; done
@@ -668,15 +704,36 @@ emulator_main "$1"`;
         output += chunk;
       });
     }
-    const closed = once(child, 'close').then(([status]) => ({ status, output }));
+    commands.push(child);
+    const ended = (event: 'close' | 'exit') =>
+      inTime(once(child, event), () => {
+        child.kill('SIGKILL');
+        return output;
+      }).then(([status]) => ({ status: status as number | null, output }));
+    const closed = ended('close');
+    // A test that failed before it waits for this has said why.
+    closed.catch(() => {});
     return {
       closed,
+      /** Unlike `closed`, does not wait for what a killed command leaves behind. */
+      exited: () => (child.exitCode === null && child.signalCode === null ? ended('exit') : null),
       kill: () => child.kill('SIGTERM'),
       waitFor: (text: string) =>
         until(
           () => output.includes(text),
           () => output,
         ),
+    };
+  }
+
+  /** Holds a lock of the queue until released, as one of Fetch's runs does. */
+  async function hold(path: string) {
+    const holder = spawn('flock', [path, 'sh', '-c', 'echo held; cat']);
+    commands.push(holder);
+    await once(holder.stdout, 'data');
+    return () => {
+      holder.stdin.end();
+      return once(holder, 'close');
     };
   }
 
@@ -687,11 +744,28 @@ emulator_main "$1"`;
   const isFree = () =>
     spawnSync('flock', ['-n', at('turns/fetch-emulator.lock'), 'true']).status === 0;
   t.after(async () => {
-    for (const pid of running()) process.kill(Number(pid), 'SIGKILL');
-    await until(isFree, () => 'the turn is still taken');
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      // One that still waits for the turn would start another emulator, and one may hold it.
+      for (const command of commands) command.kill('SIGKILL');
+      for (const pid of running()) process.kill(Number(pid), 'SIGKILL');
+      await until(isFree, () => 'the turn is still taken');
+    } finally {
+      await until(
+        () => {
+          const left = processes();
+          for (const pid of left) {
+            try {
+              process.kill(Number(pid), 'SIGKILL');
+            } catch {} // It ended meanwhile.
+          }
+          return left.length === 0;
+        },
+        () => `still running: ${processes().join(', ')}`,
+      );
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
-  return { dir, at, checkout, run, setFree, started, running, isFree };
+  return { dir, at, checkout, run, hold, setFree, started, running, isFree };
 }
 
 async function until(done: () => boolean, describe: () => string) {
@@ -700,17 +774,6 @@ async function until(done: () => boolean, describe: () => string) {
     assert.ok(Date.now() < deadline, `waited too long: ${describe()}`);
     await delay(50);
   }
-}
-
-/** Holds a lock of the queue until released, as one of Fetch's runs does. */
-async function hold(t: TestContext, path: string) {
-  const holder = spawn('flock', [path, 'sh', '-c', 'echo held; cat']);
-  t.after(() => holder.stdin.end());
-  await once(holder.stdout, 'data');
-  return () => {
-    holder.stdin.end();
-    return once(holder, 'close');
-  };
 }
 
 async function listens(server: Server, port: number) {
@@ -780,7 +843,7 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
   test('waits for the line, then the turn, and gives up in the end', async (t) => {
     const host = emulatorFixture(t);
     if (!host) return;
-    const releaseTurn = await hold(t, host.at('turns/fetch-emulator.lock'));
+    const releaseTurn = await host.hold(host.at('turns/fetch-emulator.lock'));
     writeFileSync(host.at('turns/fetch-emulator.lock'), '1 e2e in /somewhere since 09:41');
     const own = host.checkout('one');
     const late = await host.run(own, 'start', 'emulator_wait=1').closed;
@@ -788,7 +851,7 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     assert.match(late.output, /Now: e2e in \/somewhere since 09:41\./);
     assert.match(late.output, /Gave up after waiting/);
 
-    const releaseLine = await hold(t, host.at('turns/fetch-emulator-queue.lock'));
+    const releaseLine = await host.hold(host.at('turns/fetch-emulator-queue.lock'));
     const waiting = host.run(own, 'start');
     await waiting.waitFor('Waiting for a turn');
     // Not yet first in line, it does not reach for the turn.
@@ -947,7 +1010,7 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
   test('a start that is killed while it waits holds up nobody', async (t) => {
     const host = emulatorFixture(t);
     if (!host) return;
-    const release = await hold(t, host.at('turns/fetch-emulator.lock'));
+    const release = await host.hold(host.at('turns/fetch-emulator.lock'));
     const own = host.checkout('one');
     const killed = host.run(own, 'start');
     await killed.waitFor('Waiting for a turn');
@@ -978,6 +1041,92 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     assert.match(output, /already running/);
     assert.equal(host.started().length, 1);
     await host.run(own, 'stop').closed;
+  });
+
+  // Each ends the `start` right after it launched the process that is to keep the emulator.
+  for (const [moment, setup] of [
+    [
+      'before it signed for the turn',
+      `set -T; trap '[[ $BASH_COMMAND != "printf "*" emulator in "* ]] || kill -KILL $$' DEBUG`,
+    ],
+    [
+      'before that process runs its own program',
+      'setsid() { sleep 0.5; kill -KILL $$; sleep 1; exec setsid "$@"; }',
+    ],
+  ] as const) {
+    for (const next of ['start', 'stop']) {
+      test(`a start that is killed ${moment} does not hold up the next ${next}`, async (t) => {
+        const host = emulatorFixture(t);
+        if (!host) return;
+        writeFileSync(host.at('slow'), '');
+        const own = host.checkout('one');
+        const killed = await host.run(own, 'start', setup).closed;
+        assert.equal(killed.status, null, killed.output);
+        const { status, output } = await host.run(own, next).closed;
+        assert.equal(status, 0, output);
+        if (next === 'start') {
+          assert.equal(host.isFree(), false);
+          assert.equal((await host.run(own, 'stop').closed).status, 0);
+        }
+        await until(host.isFree, () => 'the turn is still taken');
+        // Never a second one, also not once the slow process gets to it.
+        assert.equal(host.started().length, next === 'start' ? 1 : 0);
+        assert.deepEqual(host.running(), []);
+      });
+    }
+  }
+
+  test('a start that is killed just as it begins to wait holds up nobody', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const release = await host.hold(host.at('turns/fetch-emulator.lock'));
+    // Too late to hear that the shell that started it is gone.
+    const slow = '#!/usr/bin/env bash\nkill -KILL $PPID\nsleep 0.5\nrm "$0"\nexec setpriv "$@"\n';
+    writeFileSync(host.at('bin/setpriv'), slow, { mode: 0o755 });
+    const own = host.checkout('one');
+    const killed = await host.run(own, 'start').closed;
+    assert.equal(killed.status, null, killed.output);
+    const line = host.at('turns/fetch-emulator-queue.lock');
+    await until(
+      () => spawnSync('flock', ['-n', line, 'true']).status === 0,
+      () => 'the line is still taken',
+    );
+    const { status, output } = await host.run(own, 'stop').closed;
+    assert.equal(status, 0, output);
+    await release();
+  });
+
+  test('a start that is killed while it waits for memory does not hold up the next', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    host.setFree(5);
+    const own = host.checkout('one');
+    const killed = host.run(own, 'start', 'memory_poll=30');
+    await killed.waitFor('Waiting for memory');
+    await delay(200);
+    killed.kill();
+    await killed.exited();
+    const stopped = await host.run(own, 'stop').closed;
+    assert.equal(stopped.status, 0, stopped.output);
+    host.setFree(20);
+    const { status, output } = await host.run(own, 'start').closed;
+    assert.equal(status, 0, output);
+    assert.doesNotMatch(output, /Waiting for another start/);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('ends one whose files were gone before it was known', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    const own = host.checkout('one');
+    // The process that keeps it looks again only once the files are gone.
+    const limits = join(own.root, 'scripts/memory-limit.sh');
+    writeFileSync(limits, `${readFileSync(limits, 'utf8')}\nemulator_poll=3\n`);
+    await host.run(own, 'start').closed;
+    rmSync(host.at('cache'), { recursive: true });
+    rmSync(own.root, { recursive: true });
+    await until(host.isFree, () => 'the turn is still taken');
+    assert.deepEqual(host.running(), []);
   });
 
   test('stops one whose files are gone', async (t) => {
@@ -1018,7 +1167,7 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     if (!host) return;
     writeFileSync(host.at('devices'), 'emulator-5554\toffline\n');
     // The first that is free, as other checkouts may run this test too.
-    const server = createServer();
+    const server = createServer().unref();
     t.after(() => server.close());
     let held = 5557;
     while (!(await listens(server, held))) held += 2;
