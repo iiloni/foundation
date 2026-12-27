@@ -29,7 +29,7 @@ import { parseArgs, promisify } from 'node:util';
 import { z } from 'zod';
 import { hasSchedule } from '../files/scripts/change-scope.ts';
 import { requiredJobs } from '../files/scripts/pr-ci-reuse.ts';
-import { failedTests } from '../files/scripts/repeat-failures.ts';
+import { describeTest, failedTests } from '../files/scripts/repeat-failures.ts';
 import { passedCi, standingFailures } from '../files/scripts/wait-for-ci.ts';
 import { apps as knownApps } from './apps.ts';
 import { ask, forget, type Gh, loadMemory, RateLimited, reader } from './github-quota.ts';
@@ -334,9 +334,7 @@ async function whatFailed(hub: Github, world: World, run: Run) {
   );
   let tests: string[] = [];
   try {
-    tests = failedTests(await world.reports(run.id)).map(
-      ({ project, file, line, title }) => `[${project}] ${file}:${line} › ${title}`,
-    );
+    tests = failedTests(await world.reports(run.id)).map(describeTest);
   } catch (error) {
     if (error instanceof RateLimited) throw error;
     // The jobs' names and the link still say where to look.

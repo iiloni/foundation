@@ -40,31 +40,40 @@ const reportSchema = z.object({ suites: z.array(suiteSchema) });
 
 export type FailedTest = {
   project: string;
+  /** The spec file that runs the test. */
+  spec: string;
+  /** Where the test is written, which can be a helper that several specs call. */
   file: string;
   line: number;
   column: number;
-  title: string;
+  /** The titles of the groups around the test, then its own. */
+  titles: string[];
 };
 
 function testsIn(report: unknown) {
   const found: (FailedTest & { status: string; attempts: (string | undefined)[] })[] = [];
-  const walk = (suite: Suite, above: string[]) => {
+  const walk = (suite: Suite, spec: string, above: string[]) => {
     for (const { title, file, line, column, tests } of suite.specs ?? []) {
       for (const { projectName: project, status, results } of tests) {
         const attempts = results.map((result) => result.status);
-        const name = [...above, title].join(' › ');
-        found.push({ project, file, line, column, title: name, status, attempts });
+        const titles = [...above, title];
+        found.push({ project, spec, file, line, column, titles, status, attempts });
       }
     }
-    for (const inner of suite.suites ?? []) walk(inner, [...above, inner.title]);
+    for (const inner of suite.suites ?? []) walk(inner, spec, [...above, inner.title]);
   };
   // The outermost suites are the files.
-  for (const file of reportSchema.parse(report).suites) walk(file, []);
+  for (const file of reportSchema.parse(report).suites) walk(file, file.title, []);
   return found;
 }
 
-const keyOf = ({ project, file, line, column, title }: FailedTest) =>
-  JSON.stringify([project, file, line, column, title]);
+const keyOf = ({ project, spec, file, line, column, titles }: FailedTest) =>
+  JSON.stringify([project, spec, file, line, column, titles]);
+
+export function describeTest({ project, spec, file, line, titles }: FailedTest) {
+  const place = file === spec ? [`${file}:${line}`] : [spec, `${file}:${line}`];
+  return `[${project}] ${[...place, ...titles].join(' › ')}`;
+}
 
 /** Tests that failed, or passed only when retried, in any of Playwright's JSON reports. */
 export function failedTests(reports: unknown[]): FailedTest[] {
@@ -88,11 +97,16 @@ export function passedEveryTime(test: FailedTest, exitCode: number | null, repor
   );
 }
 
-export function playwrightArguments({ project, file, line, column }: FailedTest) {
-  // Playwright matches the path as a regular expression.
-  const path = file.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+const literal = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+
+export function playwrightArguments({ project, spec, titles }: FailedTest) {
+  // Playwright takes both as regular expressions, and looks for the second in "project file titles
+  // tags". A place would not do: tests written in a loop share theirs, and Playwright finds no
+  // test by a place in a helper.
+  const name = [spec, ...titles.filter(Boolean)].map(literal).join(' ');
   return [
-    `/${path}$:${line}:${column}`,
+    `/${literal(spec)}$`,
+    `--grep= ${name}( @\\S+)*$`,
     `--project=${project}`,
     `--repeat-each=${REPEATS}`,
     '--retries=0',
@@ -124,8 +138,7 @@ export function repeatFailures(
   // The first repeat that fails settles the run, so nothing after it is worth the time.
   for (const test of tests) {
     if (again) break;
-    const { project, file, line, title } = test;
-    report(`[${project}] ${file}:${line} › ${title}`, repeatTest(test));
+    report(describeTest(test), repeatTest(test));
   }
   for (const command of commands) {
     if (again) break;
