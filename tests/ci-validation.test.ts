@@ -148,3 +148,34 @@ test('a scheduled run needs every job, or an earlier full pass of its commit', (
   assert.equal(gate({ ...reused, REUSE_RESULT: 'failure' }).status, 1);
   assert.equal(gate({ ...reused, PR_CI_SOURCE: '12' }).status, 1);
 });
+
+test('an Android build may be missing only when the plan of a PR leaves it out', () => {
+  const skipped = { ...approved, NATIVE_RESULT: 'skipped' };
+  const planned = { ...skipped, BUILD_ANDROID: 'false' };
+  for (const SCOPE of ['full', 'web']) {
+    const { status, output } = gate({ ...planned, SCOPE });
+    assert.equal(status, 0, SCOPE);
+    assert.match(output, /^No Android build: this PR changes nothing that it uses\.$/m);
+    // Without the answer, as in an app whose ci.yml doesn't pass it on, and with any other one.
+    for (const BUILD_ANDROID of [undefined, '', 'true', 'no', 'False']) {
+      const env = BUILD_ANDROID === undefined ? skipped : { ...skipped, BUILD_ANDROID };
+      assert.equal(gate({ ...env, SCOPE }).status, 1, `${SCOPE} ${BUILD_ANDROID}`);
+    }
+    for (const NATIVE_RESULT of ['failure', 'cancelled', '']) {
+      assert.equal(gate({ ...planned, SCOPE, NATIVE_RESULT }).status, 1, NATIVE_RESULT);
+    }
+    for (const key of ['CHECK_RESULT', 'DESKTOP_RESULT', 'ANDROID_RESULT', 'REUSE_RESULT']) {
+      assert.equal(gate({ ...planned, SCOPE, [key]: 'skipped' }).status, 1, key);
+    }
+    // It ran although it didn't have to.
+    assert.equal(gate({ ...planned, SCOPE, NATIVE_RESULT: 'success' }).status, 0);
+  }
+  assert.equal(gate({ ...planned, FORCE_FULL: 'true' }).status, 1);
+  assert.equal(gate({ ...planned, SCOPE: 'native', E2E_REQUESTED: 'false' }).status, 1);
+  for (const EVENT_NAME of ['push', 'schedule', 'workflow_dispatch', 'workflow_call']) {
+    assert.equal(gate({ ...planned, EVENT_NAME }).status, 1, EVENT_NAME);
+  }
+  const waiting = { MERGE_APPROVED: 'false', PR_APPROVED_NOW: '', E2E_REQUESTED: 'false' };
+  assert.equal(gate({ ...planned, ...waiting, BEFORE_APPROVAL: 'true' }).status, 0);
+  assert.equal(gate({ ...planned, MERGE_APPROVED: 'false' }).status, 1);
+});

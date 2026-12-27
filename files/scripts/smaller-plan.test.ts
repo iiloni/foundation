@@ -4,17 +4,21 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { changeScope } from './change-scope.ts';
+import { changeScope, needsAndroid } from './change-scope.ts';
 import { requiredJobs, reusableMainRun } from './pr-ci-reuse.ts';
 import { passedCi } from './wait-for-ci.ts';
 
-/** What CI would run for a PR in an app with these files, or for another event. */
-function planner(files: Record<string, string>, scheduled = true) {
-  // As `git grep` would, which the last test but one does for real.
-  const find = (pattern: string) => {
-    const rule = new RegExp(pattern.replace('[:alnum:]', 'A-Za-z0-9'), 'm');
+/** Finds in these files as `git grep` would, which the test in a real checkout does for real. */
+function finder(files: Record<string, string>) {
+  return (pattern: string) => {
+    const rule = new RegExp(pattern.replaceAll('[:alnum:]', 'A-Za-z0-9'), 'm');
     return Object.keys(files).filter((path) => rule.test(files[path]));
   };
+}
+
+/** What CI would run for a PR in an app with these files, or for another event. */
+function planner(files: Record<string, string>, scheduled = true) {
+  const find = finder(files);
   return (paths: string[], { event = 'pull_request', label = false, status = 'M' } = {}) => {
     const diff = paths.map((path) => `${status}\0${path}\0`).join('');
     const { scope, specs } = changeScope(diff, event, label, scheduled, find);
@@ -198,6 +202,129 @@ test('without a schedule, or without an answer from Git, no plan gets smaller', 
   assert.equal(scope('e2e/drag.ts'), 'full');
 });
 
+const androidApp = {
+  'apps/web/vite.config.ts': `
+    import { releases } from '../../packages/shared/src/releases.ts';
+    import { developmentServerUrl } from '../../scripts/dev-server.ts';
+    import { icons } from './src/lib/icons';
+    proxy: { '/api': 'http://localhost:3000' }`,
+  'apps/web/capacitor.config.ts': "import { buildChannel } from '../../scripts/build-channel.ts';",
+  'apps/web/package.json': '{"android:sync": "bash ../../scripts/sync.sh && cap sync android"}',
+  'scripts/dev-server.ts': "import './hosts.mjs';",
+  // Names a file without being part of how Android is built.
+  'apps/web/src/main.tsx': "import './lib/page.ts';",
+};
+
+/** Whether a PR that changes these paths builds Android. */
+function androidPlanner(files: Record<string, string> = androidApp, scheduled = true) {
+  return (paths: string[], { event = 'pull_request', label = false, status = 'M' } = {}) =>
+    needsAndroid(
+      paths.map((path) => `${status}\0${path}\0`).join(''),
+      event,
+      label,
+      scheduled,
+      finder(files),
+    );
+}
+
+const besideAndroid = [
+  'README.md',
+  'docs/ci.md',
+  '.claude/settings.json',
+  'foundation.json',
+  'apps/web/src/lib/page.ts',
+  'apps/web/src/lib/api.ts',
+  'apps/web/src/routes/_app.$id.(x.tsx',
+  'apps/web/src/styles.css',
+  'apps/web/src/icons/new.svg',
+  'apps/server/src/app.ts',
+  'apps/server/drizzle/0001_first.sql',
+  'packages/shared/src/schema.ts',
+  'e2e/one.spec.ts',
+  'e2e/fixtures/a.json',
+  'scripts/dev.sh',
+  'scripts/production-smoke.mjs',
+  'scripts/anything.test.ts',
+  'scripts/release.ts',
+  'Dockerfile',
+  'docker-compose.dev.yml',
+  'playwright.config.ts',
+  '.env.example',
+];
+
+test('with a schedule, a PR builds Android only for what that build uses', () => {
+  const builds = androidPlanner();
+  assert.equal(builds(besideAndroid), false);
+  for (const path of besideAndroid) assert.equal(builds([path]), false, path);
+  for (const path of [
+    'apps/web/android/app/build.gradle',
+    'apps/web/android/app/src/main/java/org/iloni/acme/MainActivity.java',
+    'apps/web/android/app/src/main/res/values/strings.xml',
+    'apps/web/capacitor.config.ts',
+    'apps/web/vite.config.ts',
+    'apps/web/package.json',
+    'apps/web/index.html',
+    'apps/web/public/pwa-192x192.png',
+    'apps/web/tsconfig.json',
+    'apps/web/src/data.json',
+    'apps/server/package.json',
+    'packages/shared/package.json',
+    'packages/shared/tsconfig.json',
+    'package.json',
+    'pnpm-lock.yaml',
+    'pnpm-workspace.yaml',
+    '.pnpmfile.mjs',
+    '.nvmrc',
+    'tsconfig.base.json',
+    'patches/@scope__package@1.0.0.patch',
+    'scripts/build-channel.ts',
+    'scripts/dev-server.ts',
+    'scripts/new.ts',
+    'scripts/nested/dev.sh',
+    '.github/workflows/ci.yml',
+    'new-folder/file.ts',
+  ]) {
+    assert.equal(builds([path]), true, path);
+    assert.equal(builds([...besideAndroid, path]), true, path);
+  }
+});
+
+test('a file that the Android build setup names is part of that build', () => {
+  const builds = androidPlanner();
+  for (const path of [
+    'packages/shared/src/releases.ts',
+    'apps/web/src/lib/icons.ts',
+    'scripts/sync.sh',
+    'scripts/hosts.mjs',
+  ])
+    assert.equal(builds([path]), true, path);
+  const gradle = { 'apps/web/android/app/build.gradle': 'apply from: "../../../scripts/x.sh"' };
+  assert.equal(androidPlanner(gradle)(['scripts/x.sh']), true);
+  assert.equal(androidPlanner(gradle)(['scripts/y.sh']), false);
+});
+
+test('a deletion, a rename, an unreadable diff and a failed search build Android', () => {
+  const builds = androidPlanner();
+  for (const status of ['D', 'T', 'U', 'R100']) {
+    assert.equal(builds(['apps/web/src/lib/page.ts'], { status }), true, status);
+    assert.equal(builds(['README.md'], { status }), true, status);
+  }
+  for (const diff of ['', 'M', 'M\0apps/web/src/a.ts', 'M\0\0', 'M\0e2e/a\nb.ts\0'])
+    assert.equal(needsAndroid(diff, 'pull_request', false, true, finder({})), true, diff);
+  const broken = () => {
+    throw new Error('git grep failed');
+  };
+  assert.equal(needsAndroid('M\0e2e/a.ts\0', 'pull_request', false, true, broken), true);
+});
+
+test('without a schedule, with `run e2e` and for anything but a PR, Android always builds', () => {
+  assert.equal(androidPlanner(androidApp, false)(besideAndroid), true);
+  const builds = androidPlanner();
+  assert.equal(builds(besideAndroid, { label: true }), true);
+  for (const event of ['push', 'schedule', 'workflow_dispatch', 'workflow_call', 'merge_group', ''])
+    assert.equal(builds(besideAndroid, { event }), true, event);
+});
+
 test('in a real checkout, the PR and its merge agree on the smaller plan', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'acme-plan-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -213,16 +340,20 @@ test('in a real checkout, the PR and its merge agree on the smaller plan', (t) =
   git('init', '-q');
   git('config', 'user.name', 'Test');
   git('config', 'user.email', 'test@example.com');
-  write({ ...app, '.github/workflows/ci.yml': `on:\n  schedule:\n    - cron: '23 0/4 * * *'\n` });
+  const ci = { '.github/workflows/ci.yml': `on:\n  schedule:\n    - cron: '23 0/4 * * *'\n` };
+  write({ ...app, ...androidApp, ...ci });
   const base = git('rev-parse', 'HEAD');
   const script = new URL('./change-scope.ts', import.meta.url).pathname;
-  const plan = (event: string) => {
+  const outputs = (event: string, FORCE_FULL = 'false') => {
     const GITHUB_OUTPUT = join(cwd, '.git/output');
     writeFileSync(GITHUB_OUTPUT, '');
-    const env = { PATH: process.env.PATH, GITHUB_EVENT_NAME: event, BEFORE: base };
+    const env = { PATH: process.env.PATH, GITHUB_EVENT_NAME: event, BEFORE: base, FORCE_FULL };
     execFileSync(process.execPath, [script], { cwd, env: { ...env, GITHUB_OUTPUT } });
     const lines = readFileSync(GITHUB_OUTPUT, 'utf8').trim().split('\n');
-    const { scope, expected, specs } = Object.fromEntries(lines.map((line) => line.split('=')));
+    return Object.fromEntries(lines.map((line) => line.split('=')));
+  };
+  const plan = (event: string) => {
+    const { scope, expected, specs } = outputs(event);
     return [scope, expected, specs];
   };
   const both = 'e2e/one.spec.ts e2e/two.spec.ts';
@@ -238,6 +369,25 @@ test('in a real checkout, the PR and its merge agree on the smaller plan', (t) =
     // The merge reuses a PR that ran this, and otherwise runs `check`.
     assert.deepEqual(plan('push'), ['merged', scope, '']);
     assert.deepEqual(plan('schedule'), ['full', 'full', '']);
+  }
+  const android = (event: string, label?: string) => {
+    const { android, expected_android } = outputs(event, label);
+    return [android, expected_android];
+  };
+  for (const [changed, build] of [
+    [{ 'apps/web/src/lib/api.ts': '1', 'scripts/turn-queue.sh': '1' }, 'false'],
+    [{ 'apps/web/src/routes/_app.$id.tsx': '1' }, 'false'],
+    // No answer at all, which CI reads as yes.
+    [{ 'packages/shared/src/releases.ts': '1' }, undefined],
+    [{ 'apps/web/src/lib/api.ts': '1', 'pnpm-lock.yaml': '1' }, undefined],
+  ] as const) {
+    git('reset', '-q', '--hard', base);
+    write(changed);
+    assert.deepEqual(android('pull_request'), [build, build]);
+    assert.deepEqual(android('pull_request', 'true'), [undefined, undefined]);
+    // Only what the merge expects of the PR goes by the change. What it runs itself does not.
+    assert.deepEqual(android('push'), [undefined, build]);
+    assert.deepEqual(android('schedule'), [undefined, undefined]);
   }
 });
 

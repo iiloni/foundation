@@ -93,12 +93,15 @@ export async function reusablePrRun(
 // A squash has a new commit id. Bind the successful gate to the introducing
 // PR, its head, the base used to choose tests, and the tree checked out there.
 // Never search past a newer failure, cancellation or incomplete run.
+// `android` is false only where the caller found that this diff needs no Android build. Releases
+// never say so, because a PR without one is not a full pass.
 export async function reusableMainRun(
   commit: string,
   parent: string,
   tree: string,
   expected: z.infer<typeof plan>,
   read: (endpoint: string) => Promise<unknown>,
+  android = true,
 ) {
   const [pr] = z
     .array(
@@ -166,7 +169,11 @@ export async function reusableMainRun(
     specs: ['check', selectedJob],
     docs: ['check'],
   };
-  return required[scope].every((name) => passed(jobs.find((job) => job.name === name)))
+  return required[scope].every((name) => {
+    const job = jobs.find((job) => job.name === name);
+    const leftOut = !android && name === 'android build' && job?.conclusion === 'skipped';
+    return leftOut || passed(job);
+  })
     ? run.id
     : null;
 }
@@ -199,6 +206,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         sha.parse(process.env.TREE),
         plan.parse(process.env.EXPECTED_SCOPE),
         read,
+        process.env.EXPECTED_ANDROID !== 'false',
       );
     } else {
       const head = sha.parse(PR_HEAD_SHA);
