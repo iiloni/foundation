@@ -128,8 +128,9 @@ function smallerPlan(changes: { status: string; path: string }[], find: Find): P
   return { scope: 'specs', specs: [...specs].sort() };
 }
 
-// What the `android build` job of ci.yml doesn't read, or reads only to bundle the web app, which
-// `check` builds too. Anything else builds, also what nobody thought of.
+// What the `android build` job of ci.yml doesn't read, or reads only to bundle the web app. `check`
+// bundles it too, but for the dev channel alone: a fault in only another channel's bundle waits for
+// the full run on `main`. Anything else builds, also what nobody thought of.
 const besideAndroid = [
   /^apps\/web\/src\/.+\.(tsx?|css|svg)$/,
   /^apps\/server\/(src|drizzle)\//,
@@ -142,7 +143,8 @@ const besideAndroid = [
   agentSettings,
   lock,
 ];
-// What decides how that job builds. A file that one of these names is part of the build.
+// What decides how that job builds. A file that one of these names itself is part of the build. A
+// script that the job in ci.yml starts would have to be added here.
 const androidSetup =
   /^(apps\/web\/(package\.json|[\w.-]+\.config\.ts|android\/.+\.gradle)|scripts\/(build-channel|dev-server)\.ts)$/;
 

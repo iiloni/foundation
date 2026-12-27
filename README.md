@@ -109,11 +109,13 @@ builds as before:
 - `android-build` also needs `needs.reuse.outputs.android != 'false'`
 - the gate gets the output `android` as `BUILD_ANDROID`
 
-The rules list what may change without a build: the web app's source, which `check` bundles too, the
-server, the browser tests, documentation, the stack's files and most scripts. Anything else builds,
-and so do a deletion, a file that the build's own setup names, such as an import of `vite.config.ts`,
-and the `run e2e` label. Full runs on `main` always build, and a release never takes a PR without an
-Android build for a full pass.
+The rules list what may change without a build: the web app's source, the server, the browser tests,
+documentation, the stack's files and most scripts. Anything else builds, and so do a deletion, a file
+that the build's own setup names, such as an import of `vite.config.ts`, and the `run e2e` label. A
+script that the Android job itself starts has to be added to the rules. `check` still bundles the web
+app, but only for the dev channel, so a fault in just the stable or preview bundle shows in the next
+full run on `main`, which always builds. A release never takes a PR without an Android build for a
+full pass, and neither does a second approval of the same commit, which runs everything again.
 
 For releases, a full run has failed as soon as one of its jobs has failed or was cancelled, also while
 the others or the repeats still run. A skipped job alone does not count.
