@@ -44,7 +44,7 @@ test('without the opt-in, a PR that waits for approval still fails, with the sam
     server: 'Checks and both E2E projects passed',
     specs: 'Checks and changed E2E specs passed',
     native: 'Native Android checks passed',
-    docs: 'Checks passed; E2E is not required for a documentation-only change',
+    docs: 'Checks passed. Nothing else tests this kind of change; likewise, E2E is not required for a documentation-only change',
   };
   const optOuts: Record<string, string>[] = [
     {},

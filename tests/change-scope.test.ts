@@ -24,7 +24,7 @@ test('only a real schedule among the triggers switches an app over', () => {
   }
 });
 
-test('the switch changes what a merge runs, and nothing else', () => {
+test('the switch changes what a merge runs, and nothing for changes to the app', () => {
   const diffs = [
     'M\0README.md\0',
     'M\0e2e/a.spec.ts\0',
