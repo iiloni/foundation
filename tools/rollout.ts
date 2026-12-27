@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { type Lock, render } from '../files/scripts/foundation.ts';
 import { type AppEntry, apps, checkoutOf, fileOnMain, run } from './apps.ts';
+import { openSyncPr } from './sync-pr.ts';
 
 const BRANCH = 'foundation/sync';
 const TITLE = 'chore(foundation): sync shared files';
@@ -29,7 +30,7 @@ export function unexpectedPaths(changed: string[], lock: Lock) {
   return changed.filter((path) => !allowed.has(path));
 }
 
-function rollOut(app: AppEntry) {
+async function rollOut(app: AppEntry) {
   const checkout = checkoutOf(app);
   run(checkout, 'git', 'fetch', '--quiet', 'origin', 'main');
   const before = fileOnMain(checkout, 'foundation.json');
@@ -61,7 +62,6 @@ function rollOut(app: AppEntry) {
     const lease = `--force-with-lease=refs/heads/${BRANCH}:${remote}`;
     run(tree, 'git', 'push', '--quiet', lease, 'origin', `HEAD:refs/heads/${BRANCH}`);
 
-    const gh = (...args: string[]) => run(tree, 'gh', ...args, '--repo', app.repo);
     const body = [
       '## Change',
       '',
@@ -77,16 +77,9 @@ function rollOut(app: AppEntry) {
       '',
       '🤖 Generated with [Claude Code](https://claude.com/claude-code)',
     ].join('\n');
-    const open = JSON.parse(gh('pr', 'list', '--head', BRANCH, '--state', 'open', '--json', 'url'));
-    let url: string = open[0]?.url ?? '';
-    if (url) gh('pr', 'edit', url, '--title', title, '--body', body);
-    else {
-      const labels = ['--label', 'maintenance', '--label', 'merge on pass'];
-      const where = ['--base', 'main', '--head', BRANCH];
-      url = gh('pr', 'create', ...where, '--title', title, '--body', body, ...labels);
-    }
-    gh('pr', 'merge', url, '--auto', '--squash', '--subject', title);
-    return url;
+    const head = run(tree, 'git', 'rev-parse', 'HEAD');
+    const gh = (...args: string[]) => run(tree, 'gh', ...args);
+    return await openSyncPr(gh, { repo: app.repo, branch: BRANCH, head, title, body });
   } finally {
     run(checkout, 'git', 'worktree', 'remove', '--force', tree);
     rmSync(parent, { recursive: true, force: true });
@@ -97,7 +90,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   for (const app of apps) {
     if (values.app && !values.app.includes(app.slug)) continue;
     try {
-      console.log(`${app.slug}: ${rollOut(app)}`);
+      console.log(`${app.slug}: ${await rollOut(app)}`);
     } catch (error) {
       process.exitCode = 1;
       console.error(`${app.slug}: failed. ${error instanceof Error ? error.message : error}`);
