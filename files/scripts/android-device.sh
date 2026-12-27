@@ -340,9 +340,10 @@ emulator_is_kept() {
 }
 
 # Whether process $1 runs keep_emulator. Until it runs a program of its own, a new process still
-# looks like the shell that started it.
+# looks like the shell that started it. Then it is setsid, with the same arguments, and has none at
+# all while Linux replaces that with bash, so only bash counts.
 is_keeper() {
-    tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline" | grep -q 'android-device.sh keep '
+    tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline" | grep -q '^bash .*android-device.sh keep '
 }
 
 # Whether someone waits for the turn. The first in line holds the line until it has the turn, and

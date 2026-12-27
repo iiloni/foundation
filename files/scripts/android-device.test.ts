@@ -957,7 +957,8 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     const host = emulatorFixture(t);
     if (!host) return;
     const own = host.checkout('one');
-    await host.run(own, 'start').closed;
+    const first = await host.run(own, 'start').closed;
+    assert.equal(first.status, 0, first.output);
     rmSync(own.root, { recursive: true });
     await until(host.isFree, () => 'the turn is still taken');
     assert.deepEqual(host.running(), []);
@@ -981,6 +982,22 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     // Until it runs a program of its own, a new process looks like the shell that started it.
     const slow = 'setsid() { sleep 1; exec setsid "$@"; }';
     const { status, output } = await host.run(own, 'start', slow).closed;
+    assert.equal(status, 0, output);
+    await host.run(own, 'stop').closed;
+  });
+
+  test('waits for that process while it changes from one program to the next', async (t) => {
+    const host = emulatorFixture(t);
+    if (!host) return;
+    // For a moment then, Linux shows no arguments for it.
+    const slow = `#!/bin/bash
+sleep 0.3
+export SCRIPT=$2 PORT=$4 STARTER=$5
+exec bash -c 'sleep 1; exec bash "$SCRIPT" keep "$PORT" "$STARTER"'
+`;
+    writeFileSync(host.at('bin/setsid'), slow, { mode: 0o755 });
+    const own = host.checkout('one');
+    const { status, output } = await host.run(own, 'start').closed;
     assert.equal(status, 0, output);
     await host.run(own, 'stop').closed;
   });
@@ -1122,7 +1139,8 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     // The process that keeps it looks again only once the files are gone.
     const limits = join(own.root, 'scripts/memory-limit.sh');
     writeFileSync(limits, `${readFileSync(limits, 'utf8')}\nemulator_poll=3\n`);
-    await host.run(own, 'start').closed;
+    const first = await host.run(own, 'start').closed;
+    assert.equal(first.status, 0, first.output);
     rmSync(host.at('cache'), { recursive: true });
     rmSync(own.root, { recursive: true });
     await until(host.isFree, () => 'the turn is still taken');
@@ -1133,7 +1151,8 @@ describe('this checkout’s own emulator', { concurrency: 4 }, () => {
     const host = emulatorFixture(t);
     if (!host) return;
     const own = host.checkout('one');
-    await host.run(own, 'start').closed;
+    const first = await host.run(own, 'start').closed;
+    assert.equal(first.status, 0, first.output);
     rmSync(host.at('cache'), { recursive: true });
     const again = await host.run(own, 'start').closed;
     assert.equal(again.status, 0, again.output);
