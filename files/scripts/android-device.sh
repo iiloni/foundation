@@ -336,7 +336,14 @@ emulator_is_kept() {
     local pid note
     read -r pid note 2>/dev/null <"$turn_dir/fetch-emulator.lock" || return
     [[ $pid =~ ^[1-9][0-9]*$ && $note == "emulator in $repo_root since "* ]] || return
-    tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep -q 'android-device.sh keep '
+    is_keeper "$pid"
+}
+
+# Whether process $1 runs keep_emulator. Until it runs a program of its own, a new process still
+# looks like the shell that started it. Then it is setsid, with the same arguments, and has none at
+# all while Linux replaces that with bash, so only bash counts.
+is_keeper() {
+    tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline" | grep -q '^bash .*android-device.sh keep '
 }
 
 # Whether someone waits for the turn. The first in line holds the line until it has the turn, and
@@ -368,8 +375,10 @@ emulator_group() {
 }
 
 # Waits for a lock, but not once this shell is gone: a flock left behind would hold up everyone.
+# The signal only comes if this shell ends after setpriv asked for it, so look for that once more.
 wait_for_lock() {
-    setpriv --pdeathsig TERM flock "$@"
+    # shellcheck disable=SC2016 # Expanded by the inner shell.
+    setpriv --pdeathsig TERM sh -c '[ "$PPID" = "$0" ] || exit 1; exec flock "$@"' "$BASHPID" "$@"
 }
 
 # Takes the line and then the turn, as Fetch's runs do. Fails once emulator_wait is over.
@@ -386,7 +395,7 @@ take_emulator_turn() {
             emulator_told=true
         fi
         left=$((emulator_begun + emulator_wait - SECONDS))
-        ! wait_for_lock -w "$((left > 0 ? left : 0))" "$lock" || continue
+        ! wait_for_lock -w "$((left > 0 ? left : 0))" "$lock" 8>&- || continue
         echo "Gave up after waiting $((emulator_wait / 60)) minutes for a turn with the emulator. Try again later." >&2
         return 1
     done
@@ -394,7 +403,8 @@ take_emulator_turn() {
 
 # Waits for the turn with the one emulator a host may run, and for memory. Returns holding the turn.
 # It holds neither that nor the line while it waits for memory or for an emulator without a turn to
-# go away, so that Fetch's runs, which can end one that they kept, are never behind it then.
+# go away, so that Fetch's runs, which can end one that they kept, are never behind it then. A
+# sleep outlives a `start` that is killed, so none may keep the checkout's lock.
 wait_for_emulator() {
     local others said='' emulator_begun=$SECONDS emulator_told=false
     local memory_free memory_needed memory_starting memory_waited=0 memory_told=0
@@ -408,7 +418,7 @@ wait_for_emulator() {
         exec 7>&- 9>&-
         if [[ -z $others ]]; then
             memory_told=$memory_waited
-            wait_for_memory 'an emulator' || return
+            wait_for_memory 'an emulator' 8>&- || return
             continue
         fi
         if ((SECONDS - emulator_begun >= emulator_wait)); then
@@ -419,14 +429,17 @@ wait_for_emulator() {
             echo "Waiting for another emulator to stop, as only one may run at a time: $others."
             said=$others
         fi
-        sleep "$emulator_poll"
+        sleep "$emulator_poll" 8>&-
     done
 }
 
 # Prints a port that no emulator has. adb looks for them on these.
 free_emulator_port() {
     local port hex listed
-    listed=$(adb devices) || return
+    if ! listed=$(timeout 60 adb devices); then
+        echo "adb could not list the devices." >&2
+        return 1
+    fi
     for ((port = 5554; port < 5586; port += 2)); do
         [[ $listed != *"emulator-$port"* ]] || continue
         printf -v hex '(%04X|%04X)' "$port" "$((port + 1))"
@@ -451,9 +464,20 @@ create_emulator() {
 }
 
 # Runs the emulator on port $1, holds the turn until it has ended, and says in $home/ended why it
-# did. Runs detached, with the turn as descriptor 9.
+# did. Runs detached, with the turn as descriptor 9. $2 is the process of the `start` that wants it.
 keep_emulator() {
-    local port=$1 job pid='' group='' now since seen used most=0 why='' log='' asked=0 sent process
+    local port=$1 starter=$2 parent signer
+    local job pid='' group='' now since seen used most=0 why='' log='' asked=0 sent process
+    # The next command knows this process by the turn's note. If `start` is killed before it wrote
+    # that, nobody could find this one, so it gives up the turn before there is an emulator.
+    while :; do
+        read -r _ _ _ parent _ <"/proc/$$/stat"
+        # After the look at the parent, which can write it until it ends.
+        read -r signer _ 2>/dev/null <"$turn_dir/fetch-emulator.lock" || signer=''
+        [[ $signer != "$$" ]] || break
+        [[ $parent == "$starter" ]] || return 0
+        sleep 0.05
+    done
     printf -v since '%(%s)T' -1
     # When the agent that started it ends, so does everything it started.
     trap 'why=${why:-"as the agent or terminal that started it ended"}' TERM INT HUP
@@ -468,6 +492,8 @@ keep_emulator() {
     job=$!
     while kill -0 "$job" 2>/dev/null; do
         [[ -n $pid ]] || { read -r pid <"$home/pid"; } 2>/dev/null || pid=''
+        # Without the file, as when someone cleared the cache at once, it could never be ended.
+        [[ -n $pid ]] || ! find_emulator || pid=$emulator_pid
         [[ -z $pid || -n $group ]] || group=$(emulator_group "$pid") || group=''
         if [[ -n $group ]]; then
             used=$(emulator_memory_mb "$group")
@@ -549,7 +575,7 @@ wait_for_android() {
             stop_emulator >&2
             return 1
         fi
-        sleep 1
+        sleep 1 8>&-
     done
 }
 
@@ -570,7 +596,7 @@ start_emulator() {
     fi
     if [[ -e $home/ending ]] && emulator_is_kept; then
         echo "The emulator of this checkout is just ending."
-        while emulator_is_kept; do sleep 0.2; done
+        while emulator_is_kept; do sleep 0.2 8>&-; done
     fi
     if find_emulator || emulator_is_kept; then
         echo "The emulator of this checkout is already running."
@@ -586,17 +612,21 @@ start_emulator() {
         # With the turn and no emulator running, these are left from ones that were killed.
         rm -rf "${cache:?}"/*/avd "${cache:?}"/*/tmp
         # Its server would otherwise keep these locks.
-        adb start-server 8>&- 9>&- || return
+        if ! timeout 60 adb start-server 8>&- 9>&-; then
+            echo "adb could not start its server." >&2
+            return 1
+        fi
         port=$(free_emulator_port 8>&- 9>&-) || return
         create_emulator || return
         touch "$home/since"
-        echo "Starting an emulator on port $port, with at most $emulator_memory of memory."
-        setsid bash "$repo_root/scripts/android-device.sh" keep "$port" </dev/null >/dev/null 2>&1 8>&- &
-        # Whoever waits reads this, and so do later commands here.
+        setsid bash "$repo_root/scripts/android-device.sh" keep "$port" "$$" </dev/null >/dev/null 2>&1 8>&- &
+        # It starts nothing until the note names it, and ends if this is killed before that. So sign
+        # only once emulator_is_kept knows it: from then on, the next command takes it up.
+        until is_keeper "$!" || ! kill -0 "$!" 2>/dev/null; do sleep 0.05 8>&- 9>&-; done
+        # Whoever waits reads this too.
         printf '%s emulator in %s since %(%H:%M)T\n' "$!" "$repo_root" -1 >"$turn_dir/fetch-emulator.lock"
         exec 9>&-
-        # For a moment it still looks like this shell, not like what emulator_is_kept knows.
-        until emulator_is_kept || [[ -e $home/ended ]] || ! kill -0 "$!" 2>/dev/null; do sleep 0.05; done
+        echo "Starting an emulator on port $port, with at most $emulator_memory of memory."
     fi
     wait_for_android || return
     # Such as that it has no memory limit.
@@ -629,7 +659,8 @@ stop_emulator() {
         fi
         echo "Stopped the emulator of this checkout."
         explain_emulator_end || true
-    elif ! flock -n 8; then
+    # What a killed one was just running can hold this for a moment.
+    elif ! wait_for_lock -w 2 8; then
         echo "This checkout is still starting an emulator. End that command first." >&2
         return 1
     else
@@ -648,7 +679,7 @@ emulator_main() {
                 return 1
             fi
             ;;
-        2:keep) ;;
+        3:keep) ;;
         *)
             echo "Usage: ./scripts/android-device.sh start | stop" >&2
             return 2
@@ -662,7 +693,7 @@ emulator_main() {
     sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
     find_turns || return
     if [[ $1 == keep ]]; then
-        keep_emulator "$2"
+        keep_emulator "$2" "$3"
         return
     fi
     checkout=$(git -C "$repo_root" rev-parse --absolute-git-dir) || return
