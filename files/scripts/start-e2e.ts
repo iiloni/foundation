@@ -4,7 +4,7 @@
 // It works on the repo it is called from, and needs no dependencies.
 import { execFile } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 
 /** Jobs that GitHub runs at once, over all of the owner's repos. */
@@ -221,11 +221,10 @@ async function limitResets(run: Run, now: number) {
   if (!/^HTTP\S* (403|429)/.test(String(answer))) return undefined;
   const header = (name: string) => String(answer).match(new RegExp(`^${name}: *(\\d+)`, 'im'))?.[1];
   const wait = header('retry-after');
-  if (wait) return now + Number(wait) * 1000;
   // Every answer says when the hour is over, also while it is not used up.
-  const reset = header('x-ratelimit-reset');
-  if (header('x-ratelimit-remaining') === '0' && reset) return Number(reset) * 1000;
-  return now + SHORT_REFUSAL;
+  const reset = header('x-ratelimit-remaining') === '0' && header('x-ratelimit-reset');
+  if (!wait && !reset) return now + SHORT_REFUSAL;
+  return Math.max(wait ? now + Number(wait) * 1000 : 0, Number(reset || 0) * 1000);
 }
 
 /** Fails if GitHub doesn't have the newest commit of the branch here. Returns the one it has. */
@@ -278,7 +277,8 @@ export function workflowInputs(workflow: string) {
 /**
  * Fails if GitHub would refuse the inputs, or the run would end at once because of them: nobody
  * should wait an hour for that. What the inputs mean is known only for a workflow that hands them
- * to chosen-e2e.ts. All others only have their names checked, and what can't be read is let through.
+ * to the same chosen-e2e.ts as here. All others only have their names checked, and what can't be
+ * read is let through.
  */
 export async function checkInputs(run: Run, commit: string, given: Record<string, string>) {
   const show = () => run('git', ['show', `${commit}:.github/workflows/e2e.yml`]);
@@ -297,6 +297,12 @@ export async function checkInputs(run: Run, commit: string, given: Record<string
   const known = ['specs', 'name', 'layout', 'repeat', 'machines'];
   if (!/\bscripts\/chosen-e2e\.ts plan\b/.test(workflow)) return;
   if (!known.every((name) => inputs.has(name))) return;
+  const own = fileURLToPath(new URL('./chosen-e2e.ts', import.meta.url));
+  const [theirs, ours] = await Promise.all([
+    run('git', ['rev-parse', `${commit}:scripts/chosen-e2e.ts`]).catch(() => undefined),
+    run('git', ['hash-object', own]).catch(() => undefined),
+  ]);
+  if (!theirs || theirs !== ours) return;
   // It needs a package, which may not be installed here. GitHub then finds what is wrong.
   const script = await import('./chosen-e2e.ts').catch(() => undefined);
   const files = await run('git', ['ls-tree', '-r', '--full-tree', '--name-only', commit, 'e2e/'])
@@ -307,6 +313,10 @@ export async function checkInputs(run: Run, commit: string, given: Record<string
   const env = Object.fromEntries(values.map(([name, value]) => [name.toUpperCase(), value]));
   script.readInputs(env, (path) => files.has(path));
 }
+
+/** Failures of `gh` after which there is no run: GitHub refused it, or never heard of it. */
+const NOT_STARTED =
+  /HTTP 4\d\d|rate limit|connection refused|no such host|error connecting to|gh auth login|ENOENT/i;
 
 /** The start failed in a way that leaves open whether GitHub had already accepted it. */
 class MayHaveStarted extends Error {}
@@ -349,8 +359,7 @@ export async function start(
     run('gh', ['workflow', 'run', 'e2e.yml', '--ref', branch, ...fields], START_LIMIT).catch(
       (error) => {
         const reason = error instanceof Error ? error.message : String(error);
-        const unsure = /gave no answer|HTTP 5\d\d|connection reset|EOF|timeout/i.test(reason);
-        if (!unsure || /rate limit/i.test(reason)) throw error;
+        if (NOT_STARTED.test(reason)) throw error;
         throw new MayHaveStarted(
           `The run MAY HAVE STARTED: ${reason}. Look before you start it again, as it can take a minute to show up: ${look}`,
         );

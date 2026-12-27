@@ -13,10 +13,13 @@ const shareSchema = z.object({
   number: z.number(),
   repeat: z.number(),
   specs: z.array(z.string()),
+});
+export type Share = z.infer<typeof shareSchema>;
+const plannedSchema = shareSchema.extend({
   /** How often a test runs on it in all, with those that turn out to be skipped. */
   runs: z.number(),
 });
-export type Share = z.infer<typeof shareSchema>;
+export type PlannedShare = z.infer<typeof plannedSchema>;
 
 const MAX_MACHINES = 4;
 const MAX_REPEATS = 200;
@@ -83,7 +86,6 @@ const suiteSchema = z.object({
   },
 });
 type Suite = z.infer<typeof suiteSchema>;
-type Test = Suite['specs'][number]['tests'][number];
 /** The parts used here of what Playwright's JSON reporter writes. */
 const reportSchema = z.object({
   suites: z.array(suiteSchema),
@@ -96,16 +98,19 @@ const reportSchema = z.object({
   }),
 });
 
-const testsIn = ({ specs, suites = [] }: Suite): Test[] => [
+/** A suite of which no more is known than what `T` says of its tests. */
+type SuiteOf<T> = { file: string; specs: { tests: T[] }[]; suites?: SuiteOf<T>[] };
+
+const testsIn = <T>({ specs, suites = [] }: SuiteOf<T>): T[] => [
   ...specs.flatMap(({ tests }) => tests),
-  ...suites.flatMap(testsIn),
+  ...suites.flatMap((suite) => testsIn(suite)),
 ];
 
 /**
  * Tests per spec in a report, without those that were skipped if `ran` is set. Only the suites at
  * the top are specs: one inside them names the file it is written in, which can be a helper.
  */
-export function countTests(suites: Suite[], ran = false) {
+export function countTests(suites: SuiteOf<{ status: string }>[], ran = false) {
   return new Map(
     suites.map((suite) => {
       const tests = testsIn(suite);
@@ -120,7 +125,7 @@ export function countTests(suites: Suite[], ran = false) {
  * calls both skipped, but expects it only of the first.
  */
 export function countSkipped(suites: Suite[], planned: number) {
-  const tests = suites.flatMap(testsIn);
+  const tests = suites.flatMap((suite) => testsIn(suite));
   const notRun = tests.filter((test) => test.status === 'skipped');
   const skipped = notRun.filter((test) => test.expectedStatus === 'skipped').length;
   const absent = Math.max(planned - tests.length, 0);
@@ -131,7 +136,11 @@ export function countSkipped(suites: Suite[], planned: number) {
  * Divides the repeats or the files, whichever leaves the busiest machine with less to do.
  * Playwright's own `--shard` never splits a file and can leave a machine with nothing to run.
  */
-export function divide(tests: Map<string, number>, repeat: number, machines: number): Share[] {
+export function divide(
+  tests: Map<string, number>,
+  repeat: number,
+  machines: number,
+): PlannedShare[] {
   const specs = [...tests.keys()];
   const total = [...tests.values()].reduce((sum, count) => sum + count, 0);
 
@@ -158,12 +167,7 @@ export function divide(tests: Map<string, number>, repeat: number, machines: num
   return byRepeats[0].runs <= busiest ? byRepeats : byFiles;
 }
 
-export function runArguments(
-  share: Omit<Share, 'runs'>,
-  name: string,
-  layout: string,
-  workers: string,
-) {
+export function runArguments(share: Share, name: string, layout: string, workers: string) {
   return [
     ...selection(share.specs, name, layout),
     `--workers=${wholeNumber('workers', workers, 16)}`,
@@ -219,7 +223,7 @@ function plan(env: Env) {
 
 function run(env: Env) {
   const { specs, name, layout } = readInputs(env, existsSync);
-  const share = shareSchema.parse(JSON.parse(env.SHARE ?? ''));
+  const share = plannedSchema.parse(JSON.parse(env.SHARE ?? ''));
   const results = join(process.cwd(), 'playwright-report', 'results.json');
   const { status } = spawnSync(
     './scripts/dev.sh',

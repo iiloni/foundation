@@ -281,9 +281,13 @@ function fixture(t: TestContext) {
     });
   const asked = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\0').slice(0, -1) : []);
   /** Pushes a branch with this workflow and one spec. */
-  const push = (workflow: string) => {
+  const push = (
+    workflow: string,
+    script = readFileSync(join(import.meta.dirname, 'chosen-e2e.ts'), 'utf8'),
+  ) => {
     for (const [path, text] of [
       ['.github/workflows/e2e.yml', workflow],
+      ['scripts/chosen-e2e.ts', script],
       ['e2e/a.spec.ts', ''],
     ]) {
       mkdirSync(join(dir, 'work', path, '..'), { recursive: true });
@@ -515,6 +519,9 @@ test('inputs that mean something else elsewhere are let through', (t) => {
   assert.match(cli(['-f', 'repeat=2']).stderr, /has no input repeat/);
   push('on: { workflow_dispatch: { inputs: { specs: {} } } }');
   assert.equal(cli(odd).stdout, `${LINK}\n`);
+  // The branch has a script with rules of its own.
+  push(WORKFLOW, '// Takes any number of machines.');
+  assert.equal(cli(odd).stdout, `${LINK}\n`);
   // Without its packages, only the names are checked.
   push(WORKFLOW);
   for (const name of ['start-e2e.ts', 'chosen-e2e.ts']) {
@@ -549,6 +556,8 @@ test('a start gets more time, and one without an answer may have worked', async 
   for (const lost of [
     'gh workflow gave no answer within 120 seconds',
     'gh workflow failed: HTTP 502: Bad Gateway',
+    'gh workflow failed: read tcp 10.0.0.1:5->10.0.0.2:443: read: connection timed out',
+    'gh workflow failed: http2: client connection lost',
   ]) {
     for (const failures of [[lost], [limited, lost]]) {
       const { said } = await startAgainst(failures);
@@ -559,8 +568,13 @@ test('a start gets more time, and one without an answer may have worked', async 
       assert.doesNotMatch(String(said), /NOT started/);
     }
   }
-  const { said } = await startAgainst(['gh workflow failed: HTTP 422: No ref found']);
-  assert.doesNotMatch(String(said), /MAY HAVE/);
+  for (const refused of [
+    'gh workflow failed: HTTP 422: Unexpected inputs provided: ["timeout"]',
+    'gh workflow failed: error connecting to api.github.com',
+  ]) {
+    const { said } = await startAgainst([refused]);
+    assert.equal(said, `Error: ${refused}`);
+  }
 });
 
 test('after the limit resets, repeats look for room again', async () => {
@@ -580,6 +594,8 @@ test('a refusal of many requests at once is waited out, not the hour', async () 
   assert.equal(await wait(`HTTP/2.0 200 OK\n${hourly}`), 60);
   // The hour's requests are used up as well.
   assert.equal(await wait(`HTTP/2.0 403 Forbidden\n${hourly.replace('4000', '0')}`), 3000);
+  const both = `Retry-After: 90\n${hourly.replace('4000', '0')}`;
+  assert.equal(await wait(`HTTP/2.0 403 Forbidden\n${both}`), 3000);
   const { said } = await startAgainst([short], '', [0], 1);
   assert.match(String(said), /NOT started: .* at once\. Try again in a few minutes/);
 });
