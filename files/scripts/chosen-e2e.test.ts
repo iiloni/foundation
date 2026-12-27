@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { countTests, divide, readInputs, runArguments, selection } from './chosen-e2e.ts';
+import {
+  countSkipped,
+  countTests,
+  divide,
+  readInputs,
+  runArguments,
+  selection,
+} from './chosen-e2e.ts';
 
 const inputs = { SPECS: 'e2e/tasks.spec.ts', LAYOUT: 'desktop', REPEAT: '1', MACHINES: '1' };
 const read = (changes: Record<string, string>) =>
@@ -53,19 +60,54 @@ test('files are matched exactly and API tests run with every layout', () => {
   ]);
 });
 
+/** As Playwright reports them: it calls a test skipped, too, that it never came to. */
+const spec = (tests: number, status = 'expected', expectedStatus = 'passed') => ({
+  tests: Array.from({ length: tests }, () => ({ status, expectedStatus })),
+});
+
 test('counts the tests of each file, also in describe blocks', () => {
-  const spec = (tests: number, status = 'expected') => ({
-    tests: Array.from({ length: tests }, () => ({ status })),
-  });
   const suites = [
     { file: 'a.spec.ts', specs: [spec(2)], suites: [{ file: 'a.spec.ts', specs: [spec(1)] }] },
-    { file: 'b.spec.ts', specs: [spec(1, 'skipped')] },
+    { file: 'b.spec.ts', specs: [spec(1, 'skipped', 'skipped')] },
   ];
   assert.deepEqual(Object.fromEntries(countTests(suites)), { 'a.spec.ts': 3, 'b.spec.ts': 1 });
   assert.deepEqual(Object.fromEntries(countTests(suites, true)), {
     'a.spec.ts': 3,
     'b.spec.ts': 0,
   });
+});
+
+test('tests written in a helper count for the spec that runs them', () => {
+  const sizes = (status?: string) => ({ file: 'sizes.ts', specs: [spec(3, status)] });
+  const suites = [
+    { file: 'a.spec.ts', specs: [spec(1)], suites: [sizes()] },
+    {
+      file: 'b.spec.ts',
+      specs: [],
+      suites: [{ file: 'b.spec.ts', specs: [], suites: [sizes(), sizes('skipped')] }],
+    },
+  ];
+  assert.deepEqual([...countTests(suites)], Object.entries({ 'a.spec.ts': 4, 'b.spec.ts': 6 }));
+  assert.deepEqual(
+    [...countTests(suites, true)],
+    Object.entries({ 'a.spec.ts': 4, 'b.spec.ts': 3 }),
+  );
+});
+
+test('a skipped test is not a missing one', () => {
+  const report = (...specs: ReturnType<typeof spec>[]) => [{ file: 'a.spec.ts', specs }];
+  const ran = [spec(3), spec(1, 'unexpected'), spec(1, 'flaky'), spec(1, 'expected', 'failed')];
+  const skipped = spec(4, 'skipped', 'skipped');
+  assert.deepEqual(countSkipped(report(...ran, skipped), 10), { skipped: 4, missing: 0 });
+  // Not in the report at all, or in it without having run.
+  assert.deepEqual(countSkipped(report(...ran, skipped), 12), { skipped: 4, missing: 2 });
+  assert.deepEqual(countSkipped(report(...ran, skipped, spec(2, 'skipped')), 12), {
+    skipped: 4,
+    missing: 2,
+  });
+  // More than planned hides nothing.
+  assert.deepEqual(countSkipped(report(...ran, spec(1, 'skipped')), 2), { skipped: 0, missing: 1 });
+  assert.deepEqual(countSkipped([], 3), { skipped: 0, missing: 3 });
 });
 
 test('every division runs each test as often as asked, with no idle machine', () => {
@@ -83,6 +125,11 @@ test('every division runs each test as often as asked, with no idle machine', ()
             repeat,
           );
         }
+        const total = files.slice(0, size).reduce((sum, [, count]) => sum + count, 0);
+        assert.equal(
+          shares.reduce((sum, { runs }) => sum + runs, 0),
+          total * repeat,
+        );
       }
     }
   }
@@ -115,4 +162,11 @@ test('runs have no retries, and keep a trace of a failure', () => {
   for (const arg of ['--workers=1', '--repeat-each=5', '--retries=0', '--trace=retain-on-failure'])
     assert.ok(args.includes(arg), arg);
   assert.throws(() => runArguments({ number: 1, repeat: 1, specs: [] }, '', 'both', ''), /workers/);
+});
+
+// The job has 60 minutes in every app's e2e.yml, and takes about 2 to get to the tests.
+test('Playwright ends early enough to write its reports before the job does', () => {
+  const args = runArguments({ number: 1, repeat: 1, specs: [] }, '', 'both', '1');
+  const limit = args.find((arg) => arg.startsWith('--global-timeout='))?.split('=')[1];
+  assert.ok(Number(limit) >= 45 * 60_000 && Number(limit) <= 55 * 60_000, limit);
 });
