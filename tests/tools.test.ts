@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import { type Lock, readLock } from '../files/scripts/foundation.ts';
 import { type AppEntry, apps, mergesSyncs } from '../tools/apps.ts';
@@ -67,6 +67,7 @@ test('syncs merge by themselves only where the field is exactly true', () => {
 });
 
 const TOOL = 'scripts/foundation.ts';
+const shared = () => readFileSync(resolve(import.meta.dirname, '../files', TOOL), 'utf8');
 
 /** An app that takes one script, and a foundation whose main branch has it. */
 function oneScript(t: TestContext) {
@@ -91,17 +92,17 @@ function oneScript(t: TestContext) {
 test('an app without the tool is synced and checked with the copy here', (t) => {
   const { tree, upstream, lock } = oneScript(t);
   const from = ['--from', upstream];
-  assert.match(runTool(tree, lock, 'sync', ...from), /1 files changed/);
+  assert.match(runTool(tree, lock, shared, 'sync', ...from), /1 files changed/);
   assert.equal(readFileSync(join(tree, 'scripts/run.sh'), 'utf8'), 'echo org.iloni.throwtasks\n');
   assert.deepEqual(Object.keys(readLock(tree).files), ['scripts/run.sh']);
-  assert.match(runTool(tree, lock, 'check', '--remote', ...from), /1 shared files match/);
+  assert.match(runTool(tree, lock, shared, 'check', '--remote', ...from), /1 shared files match/);
 
   // The check is as strict as in an app that has the tool, and the copy goes even when it fails.
   const synced = readLock(tree);
   const files = { 'scripts/run.sh': 'wrong' };
   writeFileSync(join(tree, 'foundation.json'), JSON.stringify({ ...synced, files }));
   assert.throws(
-    () => runTool(tree, lock, 'check', '--remote', ...from),
+    () => runTool(tree, lock, shared, 'check', '--remote', ...from),
     /edited here[\s\S]*Sync again/,
   );
   assert.ok(!existsSync(join(tree, TOOL)));
@@ -111,7 +112,7 @@ test('a tool that is not in the lock is neither run nor replaced', (t) => {
   const { tree, lock } = oneScript(t);
   mkdirSync(join(tree, 'scripts'));
   writeFileSync(join(tree, TOOL), "console.log('own')");
-  assert.throws(() => runTool(tree, lock, 'sync'), /EEXIST/);
+  assert.throws(() => runTool(tree, lock, shared, 'sync'), /EEXIST/);
   assert.equal(readFileSync(join(tree, TOOL), 'utf8'), "console.log('own')");
 });
 
@@ -120,6 +121,6 @@ test('an app that takes the tool runs its own copy', (t) => {
   mkdirSync(join(tree, 'scripts'));
   writeFileSync(join(tree, TOOL), "console.log('own')");
   const files = { ...lock.files, [TOOL]: 'x' };
-  assert.equal(runTool(tree, { ...lock, files }, 'sync'), 'own');
+  assert.equal(runTool(tree, { ...lock, files }, shared, 'sync'), 'own');
   assert.ok(existsSync(join(tree, TOOL)));
 });

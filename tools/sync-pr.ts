@@ -52,6 +52,8 @@ export async function publishSync(
 ) {
   if (!pr.merges) withdrawApproval(gh, pr);
   push();
+  // One given while this ran was for the older commit too.
+  if (!pr.merges) withdrawApproval(gh, pr);
   return openSyncPr(gh, pr, sleep);
 }
 

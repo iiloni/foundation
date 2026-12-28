@@ -205,3 +205,14 @@ test('with a standing approval, a refresh keeps the approval and merges by itsel
   await publishSync(gh, push, pr, sleep);
   assert.deepEqual(order(), ['git push', 'push', 'edit', 'auto-merge']);
 });
+
+test('without a standing approval, one that is given during the push is taken back too', async () => {
+  const open = ['maintenance'];
+  const { gh, push, sleep, order } = github({ open });
+  const approvedMeanwhile = () => {
+    push();
+    open.push('merge on pass');
+  };
+  await publishSync(gh, approvedMeanwhile, waiting, sleep);
+  assert.deepEqual(order(), ['git push', WITHDRAW, 'push', 'edit']);
+});

@@ -6,13 +6,21 @@
 // elsewhere the owner approves each. This refuses to open one that holds anything but a sync: only
 // files in the app's lock may change, and the lock must check out against foundation. It works in a
 // throwaway worktree and never touches the app's checkout.
-import { constants, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { type Lock, render } from '../files/scripts/foundation.ts';
-import { type AppEntry, apps, checkoutOf, fileOnMain, mergesSyncs, run } from './apps.ts';
+import {
+  type AppEntry,
+  apps,
+  checkoutOf,
+  fileOnMain,
+  foundation,
+  mergesSyncs,
+  run,
+} from './apps.ts';
 import { publishSync } from './sync-pr.ts';
 
 const TOOL = 'scripts/foundation.ts';
@@ -32,17 +40,25 @@ export function unexpectedPaths(changed: string[], lock: Lock) {
   return changed.filter((path) => !allowed.has(path));
 }
 
+/** The tool as of foundation's main, which is what a sync gives the apps that take it. */
+function toolOnMain() {
+  run(foundation, 'git', 'fetch', '--quiet', 'origin', 'main');
+  const text = fileOnMain(foundation, `files/${TOOL}`);
+  if (!text) throw new Error(`foundation's main branch has no files/${TOOL}`);
+  return text;
+}
+
 /**
- * Runs the app's own copy of the tool, or this repo's in an app that does not take it. The tool
- * works on the folder it lies in, so that copy is there only while it runs.
+ * Runs the app's own copy of the tool, or the one from `shared` in an app that does not take it.
+ * The tool works on the folder it lies in, so that copy is there only while it runs.
  */
-export function runTool(tree: string, lock: Lock, ...args: string[]) {
+export function runTool(tree: string, lock: Lock, shared: () => string, ...args: string[]) {
   const tool = join(tree, TOOL);
   const start = () => run(tree, process.execPath, TOOL, ...args);
   if (TOOL in lock.files) return start();
   mkdirSync(dirname(tool), { recursive: true });
   // Fails if the app has a file of its own there.
-  copyFileSync(resolve(import.meta.dirname, '../files', TOOL), tool, constants.COPYFILE_EXCL);
+  writeFileSync(tool, shared(), { flag: 'wx' });
   try {
     return start();
   } finally {
@@ -60,12 +76,12 @@ async function rollOut(app: AppEntry) {
   const tree = join(parent, app.slug);
   run(checkout, 'git', 'worktree', 'add', '--quiet', '--detach', tree, 'origin/main');
   try {
-    const log = runTool(tree, JSON.parse(before), 'sync');
+    const log = runTool(tree, JSON.parse(before), toolOnMain, 'sync');
     const lock: Lock = JSON.parse(run(tree, 'cat', 'foundation.json'));
     // A new commit alone, with every file this app takes unchanged, is not worth a CI run.
     if (JSON.stringify(lock.files) === JSON.stringify(JSON.parse(before).files))
       return 'up to date';
-    runTool(tree, lock, 'check', '--remote');
+    runTool(tree, lock, toolOnMain, 'check', '--remote');
     run(tree, 'git', 'add', '--all');
     const changed = run(tree, 'git', 'diff', '--cached', '--name-only').split('\n');
     const unexpected = unexpectedPaths(changed, lock);

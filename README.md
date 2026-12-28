@@ -17,7 +17,9 @@ edited without going through here.
   name, environment prefix, Java package and word for its records.
 - `files/scripts/foundation.ts` is the tool, and is itself one of the shared files. An app without
   Node, such as Audio, leaves it out: it checks the hashes in its own way, `tools/rollout.ts` syncs it
-  with the copy here, and edits to its shared files are made here.
+  with the tool from `main` here, and edits to its shared files are made here. To take its first file,
+  copy the tool into the app's `scripts/`, write a `foundation.json` without files, run
+  `sync --add <path>` and delete the tool again.
 - An app takes only the files listed in its `foundation.json`, and stays on its commit until it
   syncs.
 

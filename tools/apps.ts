@@ -11,7 +11,7 @@ export type AppEntry = App & {
   fullRuns?: boolean;
 };
 
-const foundation = resolve(import.meta.dirname, '..');
+export const foundation = resolve(import.meta.dirname, '..');
 
 export const apps: AppEntry[] = JSON.parse(
   readFileSync(join(foundation, 'apps.json'), 'utf8'),
