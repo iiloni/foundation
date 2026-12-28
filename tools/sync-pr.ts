@@ -30,13 +30,24 @@ export type SyncPr = {
   merges: boolean;
 };
 
+type OpenPr = {
+  url: string;
+  labels: { name: string }[];
+  autoMergeRequest: object | null;
+  isCrossRepository: boolean;
+};
+
+/** The open PRs from the app's own branch. GitHub also lists forks' branches of that name. */
+function openPrs(gh: Gh, { repo, branch }: Pick<SyncPr, 'repo' | 'branch'>) {
+  const fields = 'url,labels,autoMergeRequest,isCrossRepository';
+  const search = ['--head', branch, '--state', 'open', '--json', fields, '--limit', '1000'];
+  const found: OpenPr[] = JSON.parse(gh('pr', 'list', ...search, '--repo', repo));
+  return found.filter((pr) => pr.isCrossRepository === false);
+}
+
 /** Takes back what the owner approved on the open PR, which was an older commit. */
 function withdrawApproval(gh: Gh, { repo, branch }: SyncPr) {
-  const fields = 'url,labels,autoMergeRequest';
-  const open = JSON.parse(
-    gh('pr', 'list', '--head', branch, '--state', 'open', '--json', fields, '--repo', repo),
-  ) as { url: string; labels: { name: string }[]; autoMergeRequest: object | null }[];
-  for (const { url, labels, autoMergeRequest } of open) {
+  for (const { url, labels, autoMergeRequest } of openPrs(gh, { repo, branch })) {
     if (autoMergeRequest) gh('pr', 'merge', url, '--disable-auto', '--repo', repo);
     if (labels.some(({ name }) => name === APPROVAL))
       gh('pr', 'edit', url, '--remove-label', APPROVAL, '--repo', repo);
@@ -65,9 +76,7 @@ export async function openSyncPr(
 ) {
   const pr = (...args: string[]) => gh('pr', ...args, '--repo', repo);
   const text = ['--title', title, '--body', body];
-  const [open] = JSON.parse(
-    pr('list', '--head', branch, '--state', 'open', '--json', 'url,labels'),
-  ) as { url: string; labels: { name: string }[] }[];
+  const [open] = openPrs(gh, { repo, branch });
   let url = open?.url;
   if (url) pr('edit', url, ...text);
   else url = pr('create', '--base', 'main', '--head', branch, ...text);
