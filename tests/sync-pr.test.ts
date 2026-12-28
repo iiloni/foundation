@@ -22,10 +22,13 @@ function github({
   open,
   starts = {},
   failedLooks = 0,
+  required = 'validation',
 }: {
   open?: string[];
   starts?: Record<string, (string | null)[]>;
   failedLooks?: number;
+  /** The check that `main` requires. */
+  required?: string;
 } = {}) {
   const steps: string[] = [];
   const runs: { id: number; conclusion: string | null; from: number }[] = [];
@@ -38,6 +41,10 @@ function github({
   };
   const gh = (...args: string[]) => {
     const value = (flag: string) => args[args.indexOf(flag) + 1];
+    if (args[1] === 'repos/iiloni/acme/rules/branches/main') {
+      const parameters = { required_status_checks: [{ context: required }] };
+      return JSON.stringify(required ? [{ type: 'deletion' }, { parameters }] : []);
+    }
     if (args[0] === 'api') {
       assert.match(
         args[1],
@@ -51,7 +58,14 @@ function github({
     if (args[1] === 'list') {
       // The push that came before has started a run of its own.
       if (open) step('push', [null]);
-      return JSON.stringify(open ? [{ url, labels: open.map((name) => ({ name })) }] : []);
+      const listed = (address: string, names: string[], isCrossRepository: boolean) => ({
+        url: address,
+        labels: names.map((name) => ({ name })),
+        isCrossRepository,
+      });
+      // A fork's PR from a branch of the same name, which no step may touch.
+      const fork = listed(`${url}0`, ['maintenance', 'merge on pass'], true);
+      return JSON.stringify(open ? [fork, listed(url, open, false)] : [fork]);
     }
     if (args[1] === 'create') {
       assert.ok(!args.includes('--label'));
@@ -135,4 +149,16 @@ test('a look that fails is made up for by the next', async () => {
   const { gh, sleep, order } = github({ failedLooks: 2 });
   assert.equal(await openSyncPr(gh, pr, sleep), url);
   assert.deepEqual(order(), labelled);
+});
+
+test('it approves nothing in an app whose main branch does not wait for CI', async () => {
+  for (const required of ['', 'lint']) {
+    const fresh = github({ required });
+    await assert.rejects(openSyncPr(fresh.gh, pr, fresh.sleep), /does not require `validation`/);
+    assert.deepEqual(fresh.order(), ['create']);
+
+    const approved = github({ required, open: ['maintenance', 'merge on pass'] });
+    await assert.rejects(openSyncPr(approved.gh, pr, approved.sleep), /does not require/);
+    assert.deepEqual(approved.order(), ['push', 'edit']);
+  }
 });

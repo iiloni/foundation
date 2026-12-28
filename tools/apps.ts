@@ -3,9 +3,13 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { App } from '../files/scripts/foundation.ts';
 
-export type AppEntry = App & { repo: string };
+export type AppEntry = App & {
+  repo: string;
+  /** Whether tools/watch-full-runs.ts looks at this app, and may act there. */
+  fullRuns?: boolean;
+};
 
-const foundation = resolve(import.meta.dirname, '..');
+export const foundation = resolve(import.meta.dirname, '..');
 
 export const apps: AppEntry[] = JSON.parse(
   readFileSync(join(foundation, 'apps.json'), 'utf8'),

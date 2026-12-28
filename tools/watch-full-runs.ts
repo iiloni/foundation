@@ -31,9 +31,10 @@ import { hasSchedule } from '../files/scripts/change-scope.ts';
 import { requiredJobs } from '../files/scripts/pr-ci-reuse.ts';
 import { describeTest, failedTests } from '../files/scripts/repeat-failures.ts';
 import { passedCi, standingFailures } from '../files/scripts/wait-for-ci.ts';
-import { apps as knownApps } from './apps.ts';
+import { apps } from './apps.ts';
 import { ask, forget, type Gh, loadMemory, RateLimited, reader } from './github-quota.ts';
 
+const knownApps = apps.filter((app) => app.fullRuns === true);
 const HOUR = 60 * 60_000;
 /** The schedule is every 4 hours, and GitHub can start it late. */
 const OVERDUE = 5 * HOUR;
@@ -139,7 +140,7 @@ export type World = {
   save: () => void;
 };
 
-/** The only two changes this tool may make on GitHub, and only in the four apps. */
+/** The only two changes this tool may make on GitHub, and only in apps with `fullRuns`. */
 export function act(repo: string, endpoint: string, fields: Record<string, string> = {}) {
   const rerun = /^actions\/runs\/[1-9]\d*\/rerun-failed-jobs$/.test(endpoint);
   const start = endpoint === 'actions/workflows/ci.yml/dispatches';

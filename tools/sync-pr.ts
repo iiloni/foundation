@@ -16,6 +16,7 @@ const LOOKS = [3, 5, 7, 10, 15, 20, 30, 30];
 /** A skipped run is over within seconds, and so is a late one listed. */
 const SETTLE = 10;
 
+type Rule = { parameters?: { required_status_checks?: { context: string }[] } };
 type Run = { id: number; conclusion: string | null };
 export type SyncPr = { repo: string; branch: string; head: string; title: string; body: string };
 
@@ -27,9 +28,11 @@ export async function openSyncPr(
 ) {
   const pr = (...args: string[]) => gh('pr', ...args, '--repo', repo);
   const text = ['--title', title, '--body', body];
-  const [open] = JSON.parse(
-    pr('list', '--head', branch, '--state', 'open', '--json', 'url,labels'),
-  ) as { url: string; labels: { name: string }[] }[];
+  const search = ['--head', branch, '--state', 'open', '--limit', '1000'];
+  const found: { url: string; labels: { name: string }[]; isCrossRepository: boolean }[] =
+    JSON.parse(pr('list', ...search, '--json', 'url,labels,isCrossRepository'));
+  // GitHub also lists PRs from forks' branches of that name.
+  const open = found.find(({ isCrossRepository }) => isCrossRepository === false);
   let url = open?.url;
   if (url) pr('edit', url, ...text);
   else url = pr('create', '--base', 'main', '--head', branch, ...text);
@@ -68,6 +71,11 @@ export async function openSyncPr(
   };
 
   try {
+    // Where `main` requires no check, `gh pr merge --auto` merges at once, whatever CI says.
+    const rules: Rule[] = JSON.parse(gh('api', `repos/${repo}/rules/branches/main`));
+    const required = rules.flatMap(({ parameters }) => parameters?.required_status_checks ?? []);
+    if (!required.some(({ context }) => context === 'validation'))
+      throw new Error("the app's main branch does not require `validation`");
     if (missing.length) await newRun('the push');
     for (const label of missing) {
       pr('edit', url, '--add-label', label);

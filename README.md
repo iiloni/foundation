@@ -2,7 +2,8 @@
 
 The files that [Catch](https://github.com/iiloni/catch), [Throw](https://github.com/iiloni/throw),
 [Bounce](https://github.com/iiloni/bounce) and [Dial](https://github.com/iiloni/dial) share, so a fix
-made in one app reaches the others.
+made in one app reaches the others. [Audio](https://github.com/iiloni/audio), a native Android app,
+can take some of the scripts too.
 
 There is no package to install. Each app commits its own copies at their usual paths, with a
 `foundation.json` that names the commit they came from and a hash of each. CI fails when a copy was
@@ -14,7 +15,12 @@ edited without going through here.
   called Acme, so they lint, typecheck and run here as they are. Java is the exception: there is no
   Android project here, so each app's own build compiles and tests it. Syncing puts in each app's
   name, environment prefix, Java package and word for its records.
-- `files/scripts/foundation.ts` is the tool, and is itself one of the shared files.
+- `files/scripts/foundation.ts` is the tool, and is itself one of the shared files. An app without
+  Node, such as Audio, leaves it out: it checks the hashes in its own way, `tools/rollout.ts` syncs
+  it with the tool from `main` here, and edits to its shared files are made here. To take its first
+  file, copy the tool into the app's `scripts/`, write a `foundation.json` without files, run `sync
+  --add <path>` and delete the tool again. Every further file there is the owner's decision too: a
+  rollout only syncs files that are already in the app's `foundation.json`.
 - An app takes only the files listed in its `foundation.json`, and stays on its commit until it
   syncs.
 
@@ -62,15 +68,18 @@ They run on the development server, where the apps' checkouts sit beside this on
 
 - `node tools/rollout.ts [--app <slug>] [--dry-run]` opens or refreshes one sync PR per app that is
   behind. These PRs have a standing approval to merge when the app's CI passes, so the tool refuses
-  to open one that changes anything but shared files. A new PR gets its labels one at a time, each
-  after the CI run of the step before is listed, because GitHub counts `validation` only from the
-  newest run and a skipped one could otherwise take its place. That should take under a minute per
-  app. If the newest run still doesn't count, or no run appears, the tool says so and exits with an
-  error. Running it again is safe and finishes a PR that is missing labels.
+  to open one that changes anything but shared files. It also stops before approving one in an app
+  whose `main` does not require the check `validation`, where nothing would wait for CI. A new PR
+  gets its labels one at a time, each after the CI run of the step before is listed, because GitHub
+  counts `validation` only from the newest run and a skipped one could otherwise take its place.
+  That should take under a minute per app. If the newest run still doesn't count, or no run appears,
+  the tool says so and exits with an error. Running it again is safe and finishes a PR that is
+  missing labels.
 - `node tools/port-check.ts [--since <date>] [--save]` lists fixes merged in one app whose file also
   exists in a sibling, for the code that is not shared.
 - `node tools/watch-full-runs.ts --config <file> [--status]` looks after the scheduled full runs on
-  `main`, for the apps whose `ci.yml` has a `schedule`. A timer runs it every 15 minutes.
+  `main`, for the apps with `"fullRuns": true` in `apps.json` whose `ci.yml` has a `schedule`. A
+  timer runs it every 15 minutes.
 
 ### Scheduled full runs
 
