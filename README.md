@@ -19,7 +19,8 @@ edited without going through here.
   Node, such as Audio, leaves it out: it checks the hashes in its own way, `tools/rollout.ts` syncs it
   with the tool from `main` here, and edits to its shared files are made here. To take its first file,
   copy the tool into the app's `scripts/`, write a `foundation.json` without files, run
-  `sync --add <path>` and delete the tool again.
+  `sync --add <path>` and delete the tool again. Every further file there is the owner's decision
+  too: a rollout only syncs files that are already in the app's `foundation.json`.
 - An app takes only the files listed in its `foundation.json`, and stays on its commit until it
   syncs.
 
@@ -66,16 +67,14 @@ A file that needs a flag per app is a sign that it should not be shared.
 They run on the development server, where the apps' checkouts sit beside this one.
 
 - `node tools/rollout.ts [--app <slug>] [--dry-run]` opens or refreshes one sync PR per app that is
-  behind. It refuses to open one that changes anything but shared files. In apps with
-  `"mergeSyncs": true` in `apps.json`, these PRs have a standing approval to merge when the app's CI
-  passes. In any other app, now only Audio, the PR waits for the owner's `merge on pass`, and every
-  run that finds the app behind pushes a new commit and first takes back an approval of the last one.
-  Changing that field needs the owner's approval.
-
-  With the standing approval, a new PR gets its labels one at a time, each after the CI run of the
-  step before is listed, because GitHub counts `validation` only from the newest run and a skipped
-  one could otherwise take its place. That should take under a minute per app. If the newest run still doesn't count, or no run appears, the tool says so and exits with an
-  error. Running it again is safe and finishes a PR that is missing labels.
+  behind. These PRs have a standing approval to merge when the app's CI passes, so the tool refuses
+  to open one that changes anything but shared files. It also stops before approving one in an app
+  whose `main` does not require the check `validation`, where nothing would wait for CI. A new PR
+  gets its labels one at a time, each after the CI run of the step before is listed, because GitHub
+  counts `validation` only from the newest run and a skipped one could otherwise take its place. That
+  should take under a minute per app. If the newest run still doesn't count, or no run appears, the
+  tool says so and exits with an error. Running it again is safe and finishes a PR that is missing
+  labels.
 - `node tools/port-check.ts [--since <date>] [--save]` lists fixes merged in one app whose file also
   exists in a sibling, for the code that is not shared.
 - `node tools/watch-full-runs.ts --config <file> [--status]` looks after the scheduled full runs on

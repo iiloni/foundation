@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import { type Lock, readLock } from '../files/scripts/foundation.ts';
-import { type AppEntry, apps, mergesSyncs } from '../tools/apps.ts';
 import { diffLines, neutral } from '../tools/port-check.ts';
 import { runTool, unexpectedPaths } from '../tools/rollout.ts';
 
@@ -47,23 +46,6 @@ test('only the substantial lines of a fix count', () => {
     '--- a/x\n+++ b/x\n-  }\n-\n-  frame.update(step, true);\n+  frame.setup(step, true);';
   assert.deepEqual(diffLines(diff, '-'), ['frame.update(step, true);']);
   assert.deepEqual(diffLines(diff, '+'), ['frame.setup(step, true);']);
-});
-
-test('syncs merge by themselves only where the field is exactly true', () => {
-  assert.equal(mergesSyncs({ ...app, mergeSyncs: true }), true);
-  for (const entry of [
-    app,
-    { ...app, mergeSyncs: false },
-    { ...app, mergeSyncs: 'true' },
-    { ...app, mergeSyncs: 1 },
-    { ...app, mergeSync: true },
-  ]) {
-    assert.equal(mergesSyncs(entry as AppEntry), false, JSON.stringify(entry));
-  }
-  for (const slug of ['catch', 'throw', 'bounce', 'dial']) {
-    const entry = apps.find((known) => known.slug === slug);
-    assert.ok(entry && mergesSyncs(entry) && entry.fullRuns === true, slug);
-  }
 });
 
 const TOOL = 'scripts/foundation.ts';

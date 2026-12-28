@@ -1,5 +1,4 @@
-// Pushes an app's sync and opens its PR, or refreshes the open one. With the app's standing
-// approval, the PR merges once CI passes. Without it, the PR waits for the owner.
+// Opens an app's sync PR, or refreshes the open one, so that it merges once CI passes.
 //
 // GitHub counts a required check only from the workflow's newest run on the commit. In the apps,
 // every label starts a run of `ci.yml`, and the run for a label that CI does not care about is
@@ -9,83 +8,35 @@
 import { setTimeout } from 'node:timers/promises';
 
 export const APPROVAL = 'merge on pass';
-const MAINTENANCE = 'maintenance';
 /** In the order in which they are added. */
-const LABELS = [MAINTENANCE, APPROVAL];
+const LABELS = ['maintenance', APPROVAL];
 const FIXES = 3;
 /** Seconds before each look at an app's runs: two minutes and eight requests at most per wait. */
 const LOOKS = [3, 5, 7, 10, 15, 20, 30, 30];
 /** A skipped run is over within seconds, and so is a late one listed. */
 const SETTLE = 10;
 
+type Rule = { parameters?: { required_status_checks?: { context: string }[] } };
 type Run = { id: number; conclusion: string | null };
-type Gh = (...args: string[]) => string;
-export type SyncPr = {
-  repo: string;
-  branch: string;
-  head: string;
-  title: string;
-  body: string;
-  /** Whether it has the standing approval (`mergesSyncs`). */
-  merges: boolean;
-};
-
-type OpenPr = {
-  url: string;
-  labels: { name: string }[];
-  autoMergeRequest: object | null;
-  isCrossRepository: boolean;
-};
-
-/** The open PRs from the app's own branch. GitHub also lists forks' branches of that name. */
-function openPrs(gh: Gh, { repo, branch }: Pick<SyncPr, 'repo' | 'branch'>) {
-  const fields = 'url,labels,autoMergeRequest,isCrossRepository';
-  const search = ['--head', branch, '--state', 'open', '--json', fields, '--limit', '1000'];
-  const found: OpenPr[] = JSON.parse(gh('pr', 'list', ...search, '--repo', repo));
-  return found.filter((pr) => pr.isCrossRepository === false);
-}
-
-/** Takes back what the owner approved on the open PR, which was an older commit. */
-function withdrawApproval(gh: Gh, { repo, branch }: SyncPr) {
-  for (const { url, labels, autoMergeRequest } of openPrs(gh, { repo, branch })) {
-    if (autoMergeRequest) gh('pr', 'merge', url, '--disable-auto', '--repo', repo);
-    if (labels.some(({ name }) => name === APPROVAL))
-      gh('pr', 'edit', url, '--remove-label', APPROVAL, '--repo', repo);
-  }
-}
-
-/** Nothing is pushed if an earlier approval could not be taken back. */
-export async function publishSync(
-  gh: Gh,
-  push: () => void,
-  pr: SyncPr,
-  sleep?: (ms: number) => Promise<unknown>,
-) {
-  if (!pr.merges) withdrawApproval(gh, pr);
-  push();
-  // One given while this ran was for the older commit too.
-  if (!pr.merges) withdrawApproval(gh, pr);
-  return openSyncPr(gh, pr, sleep);
-}
+export type SyncPr = { repo: string; branch: string; head: string; title: string; body: string };
 
 /** `gh` runs the command and returns what it printed. */
 export async function openSyncPr(
-  gh: Gh,
-  { repo, branch, head, title, body, merges }: SyncPr,
+  gh: (...args: string[]) => string,
+  { repo, branch, head, title, body }: SyncPr,
   sleep: (ms: number) => Promise<unknown> = setTimeout,
 ) {
   const pr = (...args: string[]) => gh('pr', ...args, '--repo', repo);
   const text = ['--title', title, '--body', body];
-  const [open] = openPrs(gh, { repo, branch });
+  const search = ['--head', branch, '--state', 'open', '--limit', '1000'];
+  const found: { url: string; labels: { name: string }[]; isCrossRepository: boolean }[] =
+    JSON.parse(pr('list', ...search, '--json', 'url,labels,isCrossRepository'));
+  // GitHub also lists PRs from forks' branches of that name.
+  const open = found.find(({ isCrossRepository }) => isCrossRepository === false);
   let url = open?.url;
   if (url) pr('edit', url, ...text);
   else url = pr('create', '--base', 'main', '--head', branch, ...text);
   const missing = LABELS.filter((label) => !open?.labels.some(({ name }) => name === label));
-  if (!merges) {
-    // The owner's `merge on pass` starts the run that counts, so there is none to wait for.
-    if (missing.includes(MAINTENANCE)) pr('edit', url, '--add-label', MAINTENANCE);
-    return url;
-  }
 
   // The newest run comes first.
   let runs: Run[] = [];
@@ -120,6 +71,11 @@ export async function openSyncPr(
   };
 
   try {
+    // Where `main` requires no check, `gh pr merge --auto` merges at once, whatever CI says.
+    const rules: Rule[] = JSON.parse(gh('api', `repos/${repo}/rules/branches/main`));
+    const required = rules.flatMap(({ parameters }) => parameters?.required_status_checks ?? []);
+    if (!required.some(({ context }) => context === 'validation'))
+      throw new Error("the app's main branch does not require `validation`");
     if (missing.length) await newRun('the push');
     for (const label of missing) {
       pr('edit', url, '--add-label', label);

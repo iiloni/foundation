@@ -8,7 +8,6 @@
       "javaPackage": "org.iloni.catchnotes",
       "records": "notes",
       "repo": "iiloni/catch",
-      "mergeSyncs": true,
       "fullRuns": true
     },
     {
@@ -18,7 +17,6 @@
       "javaPackage": "org.iloni.throwtasks",
       "records": "tasks",
       "repo": "iiloni/throw",
-      "mergeSyncs": true,
       "fullRuns": true
     },
     {
@@ -28,7 +26,6 @@
       "javaPackage": "org.iloni.bounce",
       "records": "trackers",
       "repo": "iiloni/bounce",
-      "mergeSyncs": true,
       "fullRuns": true
     },
     {
@@ -38,7 +35,6 @@
       "javaPackage": "org.iloni.dial",
       "records": "brews",
       "repo": "iiloni/dial",
-      "mergeSyncs": true,
       "fullRuns": true
     },
     {
@@ -48,7 +44,6 @@
       "javaPackage": "org.iloni.audio",
       "records": "profiles",
       "repo": "iiloni/audio",
-      "mergeSyncs": false,
       "fullRuns": false
     }
   ]

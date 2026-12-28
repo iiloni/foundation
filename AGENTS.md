@@ -10,11 +10,11 @@ belongs here.
 - Keep shared files free of per-app branches. If the apps need different behavior, the file is not
   shared, or the app passes the difference in.
 - A change here reaches every app that takes the file, and those sync PRs merge without another
-  approval in the apps with `"mergeSyncs": true` in `apps.json`. Say in the PR which apps take the changed files (`git grep` their `foundation.json`), what
+  approval. Say in the PR which apps take the changed files (`git grep` their `foundation.json`), what
   changes for each, and whether anyone will see it. Changes to the interface or to Android need the
   owner's explicit approval for every app listed.
-- A shared file may import from an app's own files only what every app that takes it has. Give such an import a stub
-  under `stubs/` so it typechecks here.
+- A shared file may import from an app's own files only what every app that takes it has. Give such an
+  import a stub under `stubs/` so it typechecks here.
 - `files/scripts/foundation.ts` must run with no dependencies installed.
 - Keep a shared file's tests beside it under `files/` when they need nothing from the app. Tests that
   read an app's workflows or other scripts stay in the app.

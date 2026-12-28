@@ -2,26 +2,17 @@
 //
 //   node tools/rollout.ts [--app <slug>]... [--dry-run]
 //
-// In apps with `mergeSyncs` in apps.json these PRs carry a standing approval (see README.md), and
-// elsewhere the owner approves each. This refuses to open one that holds anything but a sync: only
-// files in the app's lock may change, and the lock must check out against foundation. It works in a
-// throwaway worktree and never touches the app's checkout.
+// These PRs carry a standing approval (see README.md), so this refuses to open one that holds
+// anything but a sync: only files in the app's lock may change, and the lock must check out
+// against foundation. It works in a throwaway worktree and never touches the app's checkout.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { type Lock, render } from '../files/scripts/foundation.ts';
-import {
-  type AppEntry,
-  apps,
-  checkoutOf,
-  fileOnMain,
-  foundation,
-  mergesSyncs,
-  run,
-} from './apps.ts';
-import { publishSync } from './sync-pr.ts';
+import { type AppEntry, apps, checkoutOf, fileOnMain, foundation, run } from './apps.ts';
+import { openSyncPr } from './sync-pr.ts';
 
 const TOOL = 'scripts/foundation.ts';
 const BRANCH = 'foundation/sync';
@@ -94,14 +85,12 @@ async function rollOut(app: AppEntry) {
     run(tree, 'git', 'commit', '--quiet', '-m', title, '-m', trailer);
     const [remote] = run(tree, 'git', 'ls-remote', 'origin', `refs/heads/${BRANCH}`).split('\t');
     const lease = `--force-with-lease=refs/heads/${BRANCH}:${remote}`;
-    const push = () =>
-      run(tree, 'git', 'push', '--quiet', lease, 'origin', `HEAD:refs/heads/${BRANCH}`);
+    run(tree, 'git', 'push', '--quiet', lease, 'origin', `HEAD:refs/heads/${BRANCH}`);
 
-    const merges = mergesSyncs(app);
     const body = [
       '## Change',
       '',
-      `Takes the shared files from [foundation at \`${lock.commit.slice(0, 7)}\`](https://github.com/${lock.source}/commit/${lock.commit}). Opened by its \`tools/rollout.ts\`${merges ? ' under the standing approval for syncs' : ''}.`,
+      `Takes the shared files from [foundation at \`${lock.commit.slice(0, 7)}\`](https://github.com/${lock.source}/commit/${lock.commit}). Opened by its \`tools/rollout.ts\` under the standing approval for syncs.`,
       '',
       '```text',
       log,
@@ -109,14 +98,13 @@ async function rollOut(app: AppEntry) {
       '',
       '## Validation',
       '',
-      `\`foundation.ts check --remote\` passed: only shared files changed, and each matches foundation's main branch. ${merges ? `${app.repo}'s own CI decides the merge.` : 'It merges only once the owner approves it.'}`,
+      `\`foundation.ts check --remote\` passed: only shared files changed, and each matches foundation's main branch. ${app.repo}'s own CI decides the merge.`,
       '',
       '🤖 Generated with [Claude Code](https://claude.com/claude-code)',
     ].join('\n');
     const head = run(tree, 'git', 'rev-parse', 'HEAD');
     const gh = (...args: string[]) => run(tree, 'gh', ...args);
-    const pr = { repo: app.repo, branch: BRANCH, head, title, body, merges };
-    return await publishSync(gh, push, pr);
+    return await openSyncPr(gh, { repo: app.repo, branch: BRANCH, head, title, body });
   } finally {
     run(checkout, 'git', 'worktree', 'remove', '--force', tree);
     rmSync(parent, { recursive: true, force: true });
