@@ -234,6 +234,59 @@ android_has_apk() {
     [[ $installed == "$built" ]] || return 3
 }
 
+# Runs `adb install … <apk>` and says on descriptor 3 how much of the app has reached the device,
+# which adb itself does not. Only on Linux, and only for a device on the network whose adb server
+# runs here; otherwise this just installs.
+adb_install() {
+    local said status=0
+    if [[ ${ANDROID_SERIAL:-} != *:* || ! -d /proc/self/fd ]] || ! command -v ss >/dev/null ||
+        ! said=$(mktemp 2>/dev/null); then
+        adb install "$@" 3>&-
+        return
+    fi
+    {
+        # Descriptor 4 keeps it readable, and nothing is left behind when this is cancelled.
+        rm -f "$said"
+        (
+            pid=$BASHPID
+            show_sent "$pid" "${!#}" >&3 2>/dev/null &
+            # In this shell's place, so that whatever stops the script stops adb too.
+            exec adb install "$@" 2>&4 3>&- 4>&-
+        ) || status=$?
+        cat /proc/self/fd/4 >&2
+    } 4<>"$said"
+    return "$status"
+}
+
+# What the device has confirmed on its connections with adb's server so far, in bytes.
+arrived() {
+    ss -tniH dst "$ANDROID_SERIAL" | grep -o 'bytes_acked:[0-9]*' |
+        awk -F: '{ sum += $2 } END { print sum + 0 }'
+}
+
+# Says how much of the APK $2 has arrived until the process $1 ends. adb takes in several MB, or
+# most of the app, before they leave, so how far it is in the file says little.
+show_sent() {
+    local pid=$1 size begun same percent megabytes shown=0 step=${INSTALL_STEP:-5}
+    size=$(stat -Lc %s "$2")
+    begun=$(arrived)
+    ((begun > 0)) || return 0
+    # A terminal shows one line that changes; a log gets one for every 5%, or every INSTALL_STEP.
+    [[ ! -t 1 ]] || step=1
+    while sleep 0.5; do
+        # adb says this first when it sends only the changes.
+        same=$(sed -n 's/^\([0-9]*\) bytes are equal out of .*/\1/p' /proc/self/fd/4)
+        percent=$((($(arrived) - begun) * 100 / (size - ${same:-0} + 1)))
+        megabytes=$(((size - ${same:-0} + 500000) / 1000000))
+        [[ -d /proc/$pid/fd ]] || break
+        ((megabytes > 0 && percent >= shown + step && percent <= 100)) || continue
+        # Each line ends, as whatever is printed next must not land on it.
+        [[ ! -t 1 ]] || ((shown == 0)) || printf '\e[A\e[K'
+        shown=$((percent - percent % step))
+        printf 'Sending the app: %d%% of %d MB\n' "$shown" "$megabytes"
+    done
+}
+
 # Installs an APK over the app that is there, keeping its data. `cap run` sends the whole APK
 # each time, and uninstalls an app it cannot replace, along with its unsynced changes.
 android_install() {
@@ -242,7 +295,7 @@ android_install() {
     # takes it only under a new name, and says a later version will drop it.
     help=$(adb help 2>&1) || true
     [[ $help != *--deprecated-fastdeploy* ]] || fast=--deprecated-fastdeploy
-    output=$(adb install -r -t "$fast" "$apk" 2>&1) || status=$?
+    { output=$(adb_install -r -t "$fast" "$apk" 2>&1) || status=$?; } 3>&1
     printf '%s\n' "$output"
     # platform-tools 37.0.3 can succeed without a word although Android refused the app.
     if ((status == 0)) && android_has_apk "$apk"; then
@@ -254,7 +307,7 @@ android_install() {
     # Whether Android refused the app or the changes arrived damaged, this settles it.
     echo "Could not confirm the install that sends only the changes; sending the whole app." >&2
     status=0
-    adb install -r -t "$apk" || status=$?
+    adb_install -r -t "$apk" 3>&1 || status=$?
     ((status != 0)) || return 0
     # The first install may have worked, if only the connection dropped before it was confirmed.
     android_has_apk "$apk" || found=$?

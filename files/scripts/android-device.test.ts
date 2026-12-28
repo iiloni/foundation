@@ -12,6 +12,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -38,12 +39,36 @@ pm() {
   [[ -e "$FAKE_ADB/installed.apk" ]] || return 1
   echo "package:$FAKE_ADB/installed.apk"
 }
+# Raises what the fake ss reports to each number in the file "sends". Two calls of ss after each
+# change mean that the script has read it and said so.
+send() {
+  local sent
+  echo $$ >"$FAKE_ADB/pid"
+  # Whatever followed an earlier install has to end first.
+  [[ $kind == fast ]] || sleep 1
+  cat "$FAKE_ADB/equal-$kind" >&2 2>/dev/null
+  asked; asked
+  for sent in $(cat "$FAKE_ADB/sends-$kind" 2>/dev/null || cat "$FAKE_ADB/sends"); do
+    echo "$sent" >"$FAKE_ADB/acked"
+    asked; asked
+  done
+}
+asked() {
+  local try
+  rm -f "$FAKE_ADB/asked"
+  for ((try = 0; try < 500; try++)); do
+    [[ ! -e "$FAKE_ADB/asked" ]] || return 0
+    sleep 0.02
+  done
+  exit 65
+}
 case "$1 $2" in
   "devices -l" | "devices ") cat "$FAKE_ADB/devices" ;;
   "help ") cat "$FAKE_ADB/help" 2>/dev/null || echo "--fastdeploy: use fast deploy" ;;
   "emu avd") [[ ! -e "$FAKE_ADB/console" ]] || { cat "$FAKE_ADB/console"; exit 0; }; printf 'pixel_api36\\r\\nOK\\r\\n' ;;
   "install -r")
     [[ $* == *fastdeploy* ]] && kind=fast || kind=full
+    [[ ! -e "$FAKE_ADB/sends" ]] || send
     [[ ! -e "$FAKE_ADB/$kind" ]] || { cat "$FAKE_ADB/$kind" >&2; exit 1; }
     cat "$FAKE_ADB/note" 2>/dev/null
     # Fast deploy can say nothing and succeed when Android refused the app.
@@ -57,6 +82,17 @@ case "$1 $2" in
   "shell cksum") [[ ! -e "$FAKE_ADB/no-cksum" ]] || exit 127; cksum "$3" ;;
   "shell am") cat "$FAKE_ADB/launch" 2>/dev/null || echo Starting ;;
 esac
+`;
+
+// Two connections of adb's server, as `ss` prints them.
+const fakeSs = `#!/usr/bin/env bash
+[[ "$*" == "-tniH dst $ANDROID_SERIAL" ]] || exit 64
+touch "$FAKE_ADB/asked"
+acked=$(cat "$FAKE_ADB/acked" 2>/dev/null || echo 0)
+for bytes in 1000 $((acked + 1)); do
+  echo "ESTAB 0 0 192.0.2.1:40000 $ANDROID_SERIAL"
+  echo "	 cubic rto:204 bytes_sent:99999999 bytes_acked:$bytes bytes_received:50"
+done
 `;
 
 // Stands in for `cap run android --list --json`.
@@ -85,7 +121,8 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
   const write = (name: string, text: string) => writeFileSync(join(dir, name), text);
   write('adb', fakeAdb);
   write('pnpm', fakePnpm);
-  for (const name of ['adb', 'pnpm']) chmodSync(join(dir, name), 0o755);
+  write('ss', fakeSs);
+  for (const name of ['adb', 'pnpm', 'ss']) chmodSync(join(dir, name), 0o755);
   write('devices', `List of devices attached\n${devices.map((line) => `${line}\n`).join('')}\n`);
 
   const env = (serial?: string) => {
@@ -120,6 +157,37 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
+  async function runOnTerminal(
+    t: TestContext,
+    body: string,
+    { target = '', extra }: Omit<Options, 'serial'> = {},
+    keys: Iterable<string> = '',
+  ) {
+    write('dev.sh', script(body));
+    const command = onTerminal(['bash', '--norc', join(dir, 'dev.sh'), target]);
+    if (!command) {
+      t.skip('requires script or python3 to open a terminal');
+      return null;
+    }
+    const child = spawn(command[0]!, command.slice(1), { env: { ...env(), ...extra } });
+    const pending = [...keys];
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.on('data', (chunk) => {
+        output += chunk;
+        if (!output.endsWith(']: ')) return;
+        const key = pending.shift();
+        assert.ok(key, `asked again: ${output}`);
+        child.stdin.write(key);
+      });
+    }
+    const [status] = await inTime(once(child, 'close'), () => {
+      child.kill('SIGKILL');
+      return output;
+    });
+    return { status, output: output.replaceAll('\r', '') };
+  }
+
   return {
     dir,
     write,
@@ -128,35 +196,19 @@ function fixture(t: TestContext, devices: string[] = [PHONE]) {
       existsSync(join(dir, 'log')) ? readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') : [],
     select: (options?: Options) => run(select, options),
     /** Runs on a terminal of its own, typing one of `keys` each time it asks. */
-    selectOnTerminal: async (
+    selectOnTerminal: (
       t: TestContext,
       keys: Iterable<string> = '',
-      { target = '', extra }: Omit<Options, 'serial'> = {},
-    ) => {
-      write('dev.sh', script(select));
-      const command = onTerminal(['bash', '--norc', join(dir, 'dev.sh'), target]);
-      if (!command) {
-        t.skip('requires script or python3 to open a terminal');
-        return null;
-      }
-      const child = spawn(command[0]!, command.slice(1), { env: { ...env(), ...extra } });
-      const pending = [...keys];
-      let output = '';
-      for (const stream of [child.stdout, child.stderr]) {
-        stream.on('data', (chunk) => {
-          output += chunk;
-          if (!output.endsWith(']: ')) return;
-          const key = pending.shift();
-          assert.ok(key, `asked again: ${output}`);
-          child.stdin.write(key);
-        });
-      }
-      const [status] = await inTime(once(child, 'close'), () => {
-        child.kill('SIGKILL');
-        return output;
-      });
-      return { status, output: output.replaceAll('\r', '') };
-    },
+      options: Omit<Options, 'serial'> = {},
+    ) => runOnTerminal(t, select, options, keys),
+    runOnTerminal,
+    /** Starts it in a process group of its own. */
+    start: (body: string, { serial, extra }: Options = {}) =>
+      spawn('bash', ['--norc', '-c', script(body)], {
+        env: { ...env(serial), ...extra },
+        detached: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
   };
 }
 
@@ -522,6 +574,136 @@ test('finds the new version there when the connection comes back', (t) => {
   assert.match(result.stderr, /not found\nThe new version is on the device after all\.\n$/);
   assert.match(result.stdout, /launched/);
 });
+
+const ADDRESS = '192.0.2.10:5555';
+/** Installs an app of 20 MB, while the device confirms the bytes in `sends` one after the other. */
+function installing(t: TestContext, sends: number[], files: Record<string, string> = {}) {
+  const adb = fixture(t);
+  adb.write('app.apk', '');
+  truncateSync(join(adb.dir, 'app.apk'), 20_000_000);
+  if (sends.length > 0) adb.write('sends', sends.join('\n'));
+  for (const [name, text] of Object.entries(files)) adb.write(name, text);
+  const tmp = join(adb.dir, 'tmp');
+  mkdirSync(tmp);
+  return {
+    adb,
+    tmp,
+    // It looks more often than every half second here.
+    body: 'sleep() { command sleep 0.05; }\nandroid_install "$FAKE_ADB/app.apk"\necho launched',
+    extra: { TMPDIR: tmp },
+  };
+}
+const sending = (total: number, ...percents: number[]) =>
+  percents.map((percent) => `Sending the app: ${percent}% of ${total} MB\n`).join('');
+
+describe('says how much of the app has arrived', { skip: process.platform !== 'linux' }, () => {
+  // These also show that nothing is left running: it would hold the output open.
+  test('in steps of 5%, or of INSTALL_STEP', (t) => {
+    const sends = [300_000, 1_500_000, 2_000_001, 9_300_000, 20_000_000];
+    for (const [step, percents] of [
+      [undefined, [5, 10, 45, 95]],
+      ['1', [1, 7, 10, 46, 99]],
+    ] as const) {
+      const { adb, tmp, body, extra } = installing(t, sends);
+      const result = adb.run(body, {
+        serial: ADDRESS,
+        extra: { ...extra, ...(step ? { INSTALL_STEP: step } : {}) },
+      });
+      assert.deepEqual(result, {
+        status: 0,
+        stdout: `${sending(20, ...percents)}Success\nlaunched\n`,
+        stderr: '',
+      });
+      assert.deepEqual(readdirSync(tmp), []);
+    }
+  });
+
+  test('of only the changes with fast deploy', (t) => {
+    const equal = '16000000 bytes are equal out of 19900000 (80.40%)\n';
+    const { adb, body, extra } = installing(t, [2_000_001, 3_000_001], { 'equal-fast': equal });
+    const result = adb.run(body, { serial: ADDRESS, extra });
+    assert.equal(result.stdout, `${sending(4, 50, 75)}Success\n${equal}launched\n`);
+    assert.equal(result.stderr, '');
+  });
+
+  test('not when hardly anything has to be sent', (t) => {
+    const equal = '19900000 bytes are equal out of 19950000 (99.75%)\n';
+    const { adb, body, extra } = installing(t, [90_000], { 'equal-fast': equal });
+    const result = adb.run(body, { serial: ADDRESS, extra });
+    assert.equal(result.stdout, `Success\n${equal}launched\n`);
+  });
+
+  test('in both installs, and keeps the errors and exit status of one that fails', (t) => {
+    // What the first install sent does not count in the second.
+    const { adb, tmp, body, extra } = installing(t, [10_000_001, 14_000_001], {
+      fast: REFUSED,
+      full: REFUSED,
+      'sends-full': '18100001',
+      'installed.apk': 'old version',
+    });
+    const result = adb.run(body, { serial: ADDRESS, extra });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, `${sending(20, 50, 70)}${REFUSED}${sending(20, 20)}`);
+    assert.match(
+      result.stderr,
+      /^Could not confirm .*\nadb: failed to install: .*\nThe new version was NOT installed\./,
+    );
+    assert.deepEqual(readdirSync(tmp), []);
+  });
+
+  test('on one line in a terminal', async (t) => {
+    const { adb, body, extra } = installing(t, [2_000_001, 5_200_001]);
+    const result = await adb.runOnTerminal(t, body, {
+      extra: { ...extra, ANDROID_SERIAL: ADDRESS },
+    });
+    if (!result) return;
+    assert.equal(result.status, 0, result.output);
+    assert.equal(
+      result.output,
+      `${sending(20, 10)}\x1b[A\x1b[K${sending(20, 26)}Success\nlaunched\n`,
+    );
+  });
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    test(`until ${signal} stops it, along with adb`, async (t) => {
+      const { adb, tmp, body, extra } = installing(t, [2_000_001, ...Array(400).fill(3_000_001)]);
+      const child = adb.start(body, { serial: ADDRESS, extra });
+      let output = '';
+      child.stdout.on('data', (chunk) => {
+        // A terminal, and the review page, send it to every process of the script.
+        if (!output) process.kill(-child.pid!, signal);
+        output += chunk;
+      });
+      const [, by] = await inTime(once(child, 'close'), () => {
+        process.kill(-child.pid!, 'SIGKILL');
+        return output;
+      });
+      assert.equal(by, signal);
+      assert.equal(output, sending(20, 10));
+      const command = `/proc/${readFileSync(join(adb.dir, 'pid'), 'utf8').trim()}/cmdline`;
+      for (let i = 0; i < 100 && existsSync(command) && readFileSync(command, 'utf8'); i++) {
+        await delay(50);
+      }
+      assert.ok(!existsSync(command) || !readFileSync(command, 'utf8'), 'adb still runs');
+      assert.deepEqual(readdirSync(tmp), []);
+    });
+  }
+});
+
+for (const [name, serial, before] of [
+  ['over USB', 'PHONE1', ''],
+  ['on a local emulator', 'emulator-5554', ''],
+  ['without ss', ADDRESS, 'command() { [[ $2 != ss ]] && builtin command "$@"; }\n'],
+  ['when ss fails', ADDRESS, 'ss() { echo broken >&2; return 1; }\n'],
+] as const) {
+  test(`installs without progress ${name}`, (t) => {
+    const { adb, tmp, extra } = installing(t, []);
+    const result = adb.run(`${before}android_install "$FAKE_ADB/app.apk"`, { serial, extra });
+    assert.deepEqual(result, { status: 0, stdout: 'Success\n', stderr: '' });
+    assert.ok(serial === ADDRESS || !existsSync(join(adb.dir, 'asked')));
+    assert.deepEqual(readdirSync(tmp), []);
+  });
+}
 
 /** What `cap run` is told to use when it lists `ids`. The emulators are called pixel_api36. */
 function capTarget(t: TestContext, ids: string[], emulators = [EMULATOR]) {
