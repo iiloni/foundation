@@ -36,8 +36,11 @@ type ReadJobs = (runId: number) => Promise<unknown>;
 /** GitHub's word for where `head` is from `base`, such as `ahead`. */
 type Compare = (base: string, head: string) => Promise<string>;
 
-/** Pauses before each further try of a read. GitHub asks for a minute after too many at once. */
+/** Pauses before each further try of a read. */
 const RETRY_PAUSES = [10_000, 30_000, 60_000];
+/** The shortest one after a rate limit, as GitHub asks for. */
+const LIMITED_PAUSE = 60_000;
+const rateLimit = /rate limit|HTTP 429/i;
 
 /** Whether a failed `gh` might work a little later: no connection, HTTP 5xx or a rate limit. */
 function canPass(error: unknown) {
@@ -46,9 +49,9 @@ function canPass(error: unknown) {
   if (killed) return true;
   const said = stderr || message || '';
   const status = Number(said.match(/HTTP (\d{3})/)?.[1] ?? 0);
-  if (status)
-    return status >= 500 || status === 429 || (status === 403 && /rate limit/i.test(said));
-  return /^(Get "https:|error connecting to )|connection reset|unexpected EOF|stream error/m.test(
+  if (status) return status >= 500 || status === 429 || (status === 403 && rateLimit.test(said));
+  // The connection can also break in the middle of an answer, which `gh` words in other ways.
+  return /^(Get "https:|error connecting to )|connection (reset|lost|timed out)|timeout|unexpected EOF|stream error/m.test(
     said,
   );
 }
@@ -63,10 +66,11 @@ export async function retryRead<T>(
   now: () => number = Date.now,
   sleep: (ms: number) => Promise<unknown> = setTimeout,
 ): Promise<T> {
-  for (const pause of RETRY_PAUSES) {
+  for (const usual of RETRY_PAUSES) {
     try {
       return await read();
     } catch (error) {
+      const pause = rateLimit.test(String(error)) ? Math.max(usual, LIMITED_PAUSE) : usual;
       if (!canPass(error) || now() + pause >= until) throw error;
       const reason = String(error).replace(/\s+/g, ' ').trim();
       console.log(`Could not read from GitHub. Trying again in ${pause / 1000} s. ${reason}`);
@@ -365,20 +369,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const failures = async () => {
       if (!scheduled) return [];
       const since = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString().slice(0, 10);
-      const pages = await Promise.all(
-        ['schedule', 'workflow_dispatch'].map(async (event) => {
-          const found = await retry(() =>
-            read(
-              `actions/workflows/ci.yml/runs?event=${event}&created=%3E%3D${since}&per_page=100`,
-            ),
-          );
-          const runs = found.flatMap((page) => runsSchema.parse(page).workflow_runs);
-          const { total_count } = z.object({ total_count: z.number() }).parse(found[0]);
-          if (runs.length < total_count) throw new Error(`GitHub left out some ${event} runs.`);
-          return runs;
-        }),
-      );
-      return standingFailures({ workflow_runs: pages.flat() }, jobs, compare);
+      const all: z.infer<typeof runsSchema>['workflow_runs'] = [];
+      // One after the other, so that neither is still retried once the other has failed.
+      for (const event of ['schedule', 'workflow_dispatch']) {
+        const found = await retry(() =>
+          read(`actions/workflows/ci.yml/runs?event=${event}&created=%3E%3D${since}&per_page=100`),
+        );
+        const runs = found.flatMap((page) => runsSchema.parse(page).workflow_runs);
+        const { total_count } = z.object({ total_count: z.number() }).parse(found[0]);
+        if (runs.length < total_count) throw new Error(`GitHub left out some ${event} runs.`);
+        all.push(...runs);
+      }
+      return standingFailures({ workflow_runs: all }, jobs, compare);
     };
     let url: string | null;
     if (process.argv[2] === 'check') {

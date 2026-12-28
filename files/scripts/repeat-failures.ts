@@ -158,8 +158,13 @@ export function repeatFailures(
   };
   // No test stands for these, so there is nothing to repeat that could clear them.
   const errors = errorsOutsideTests(reports);
-  for (const error of errors) write(`Failed outside of any test: ${error}`);
-  if (errors.length) return true;
+  if (errors.length) {
+    for (const error of errors) write(`Failed outside of any test: ${error}`);
+    const many = tests.length > MOST_TESTS;
+    const names = many ? [`${tests.length} failed tests`] : tests.map(describeTest);
+    for (const name of [...names, ...commands]) write(`Not repeated: ${name}`);
+    return true;
+  }
   if (tests.length > MOST_TESTS) {
     report(`${tests.length} tests failed, too many to be flakes`, false);
     return again;

@@ -588,7 +588,8 @@ test('a look at a running run that GitHub does not answer neither ends nor passe
 });
 
 /** As `gh` fails, by what it says. */
-const refused = (stderr: string) => Object.assign(new Error('Command failed: gh api'), { stderr });
+const refused = (stderr: string) =>
+  Object.assign(new Error(`Command failed: gh api\n${stderr}`), { stderr });
 /** A release that waits for a run that passed, where the first reads of a kind fail. */
 async function release(
   { runs = [], jobs: jobErrors = [] }: { runs?: Error[]; jobs?: Error[] },
@@ -625,10 +626,13 @@ test('a release outlasts a read that fails for a moment', async (t) => {
     refused('error connecting to api.github.com\ncheck your internet connection'),
     refused('Get "https://api.github.com/repos": dial tcp: lookup api.github.com: i/o timeout'),
     refused('unexpected EOF'),
+    refused('read tcp 10.1.0.4:51234->192.0.2.1:443: i/o timeout'),
+    refused('http2: client connection lost'),
     Object.assign(new Error('Command failed: gh api'), { killed: true, stderr: '' }),
   ]) {
     for (const kind of ['runs', 'jobs'] as const) {
-      const { result, reads } = await release({ [kind]: [error] });
+      const { result, reads, time } = await release({ [kind]: [error] });
+      assert.equal(time, /rate limit/.test(error.message) ? 60_000 : 10_000, error.message);
       assert.deepEqual(result, { status: 'fulfilled', value: run.html_url }, String(error));
       assert.deepEqual(reads, { runs: 1, jobs: 1, [kind]: 2 });
     }

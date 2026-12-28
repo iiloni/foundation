@@ -230,7 +230,8 @@ test('a spec file that did not load ends it as a failure, and nothing is repeate
       /Failed outside of any test: Error: Cannot find module '\/app\/e2e\/gone'/,
     );
     assert.doesNotMatch(stdout, /No failed test to repeat/);
-    assert.equal(summary, `- ${stdout}`);
+    const left = suites.length ? `- Not repeated: ${describeTest(failure)}\n` : '';
+    assert.equal(summary, `- ${stdout.split('\n')[0]}\n${left}`);
   }
   // A report that says nothing about errors is not one of Playwright's.
   assert.equal(repeat(t, { 'a.json': { suites: [] } }).status, 1);
