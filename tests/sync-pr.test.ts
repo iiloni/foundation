@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { openSyncPr } from '../tools/sync-pr.ts';
+import { openSyncPr, publishSync } from '../tools/sync-pr.ts';
 
 const url = 'https://github.com/iiloni/acme/pull/7';
 const pr = {
@@ -9,6 +9,7 @@ const pr = {
   head: 'abc',
   title: 'chore: sync',
   body: 'Body',
+  merges: true,
 };
 const MAINTENANCE = 'add maintenance';
 const APPROVE = 'add merge on pass';
@@ -20,10 +21,15 @@ const WITHDRAW = 'remove merge on pass';
  */
 function github({
   open,
+  autoMerge = false,
+  failing,
   starts = {},
   failedLooks = 0,
 }: {
   open?: string[];
+  autoMerge?: boolean;
+  /** A step that GitHub refuses. */
+  failing?: string;
   starts?: Record<string, (string | null)[]>;
   failedLooks?: number;
 } = {}) {
@@ -32,6 +38,7 @@ function github({
   let looks = 0;
   let waited = 0;
   const step = (name: string, usual: (string | null)[]) => {
+    if (name === failing) throw new Error(`HTTP 502 on ${name}`);
     steps.push(name);
     for (const conclusion of starts[name] ?? usual)
       runs.push({ id: runs.length + 1, conclusion, from: looks + 2 });
@@ -48,6 +55,11 @@ function github({
       return JSON.stringify({ workflow_runs: runs.filter(({ from }) => looks >= from) });
     }
     assert.equal(value('--repo'), pr.repo);
+    if (args[1] === 'list' && value('--json').includes('autoMergeRequest')) {
+      const autoMergeRequest = autoMerge ? {} : null;
+      const labels = open?.map((name) => ({ name }));
+      return JSON.stringify(labels ? [{ url, labels, autoMergeRequest }] : []);
+    }
     if (args[1] === 'list') {
       // The push that came before has started a run of its own.
       if (open) step('push', [null]);
@@ -59,12 +71,18 @@ function github({
       return url;
     }
     assert.equal(args[2], url);
-    if (args[1] === 'merge') step('auto-merge', []);
+    if (args.includes('--disable-auto')) {
+      autoMerge = false;
+      step('no auto-merge', []);
+    } else if (args[1] === 'merge') step('auto-merge', []);
     else if (args.includes('--add-label')) {
       const label = value('--add-label');
       step(`add ${label}`, [label === 'maintenance' ? 'skipped' : null]);
-    } else if (args.includes('--remove-label')) step(`remove ${value('--remove-label')}`, [null]);
-    else step('edit', []);
+    } else if (args.includes('--remove-label')) {
+      const label = value('--remove-label');
+      step(`remove ${label}`, [null]);
+      open = open?.filter((name) => name !== label);
+    } else step('edit', []);
     return '';
   };
   const sleep = async (ms: number) => {
@@ -73,7 +91,11 @@ function github({
   };
   /** The steps, with a wait of any length as one. */
   const order = () => steps.filter((name, at) => name !== 'wait' || steps[at - 1] !== 'wait');
-  return { gh, sleep, order, count: () => ({ looks, waited }) };
+  /** The fake lists a refreshed PR's run at the next look, so this only marks the moment. */
+  const push = () => {
+    steps.push('git push');
+  };
+  return { gh, push, sleep, order, count: () => ({ looks, waited }) };
 }
 
 const labelled = ['create', 'wait', MAINTENANCE, 'wait', APPROVE, 'wait', 'auto-merge', 'wait'];
@@ -135,4 +157,51 @@ test('a look that fails is made up for by the next', async () => {
   const { gh, sleep, order } = github({ failedLooks: 2 });
   assert.equal(await openSyncPr(gh, pr, sleep), url);
   assert.deepEqual(order(), labelled);
+});
+
+const waiting = { ...pr, merges: false };
+
+test('without a standing approval, a new PR is ready for review and waits for the owner', async () => {
+  const { gh, push, sleep, order, count } = github();
+  const calls: string[][] = [];
+  const spy = (...args: string[]) => {
+    calls.push(args);
+    return gh(...args);
+  };
+  assert.equal(await publishSync(spy, push, waiting, sleep), url);
+  assert.deepEqual(order(), ['git push', 'create', MAINTENANCE]);
+  assert.equal(count().looks, 0);
+  assert.ok(!calls.flat().includes('--draft'));
+  assert.ok(!calls.flat().includes('merge on pass'));
+});
+
+test('without a standing approval, an earlier approval is taken back before the push', async () => {
+  const approved = github({ open: ['maintenance', 'merge on pass'], autoMerge: true });
+  await publishSync(approved.gh, approved.push, waiting, approved.sleep);
+  assert.deepEqual(approved.order(), ['no auto-merge', WITHDRAW, 'git push', 'push', 'edit']);
+
+  const unapproved = github({ open: ['maintenance'] });
+  await publishSync(unapproved.gh, unapproved.push, waiting, unapproved.sleep);
+  assert.deepEqual(unapproved.order(), ['git push', 'push', 'edit']);
+});
+
+test('nothing is pushed when an earlier approval cannot be taken back', async () => {
+  for (const failing of ['no auto-merge', WITHDRAW]) {
+    const { gh, push, sleep, order } = github({
+      open: ['merge on pass'],
+      autoMerge: true,
+      failing,
+    });
+    await assert.rejects(publishSync(gh, push, waiting, sleep), /HTTP 502/);
+    assert.ok(!order().includes('git push'), failing);
+  }
+});
+
+test('with a standing approval, a refresh keeps the approval and merges by itself', async () => {
+  const { gh, push, sleep, order } = github({
+    open: ['maintenance', 'merge on pass'],
+    autoMerge: true,
+  });
+  await publishSync(gh, push, pr, sleep);
+  assert.deepEqual(order(), ['git push', 'push', 'edit', 'auto-merge']);
 });

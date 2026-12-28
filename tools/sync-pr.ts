@@ -1,4 +1,5 @@
-// Opens an app's sync PR, or refreshes the open one, so that it merges once CI passes.
+// Pushes an app's sync and opens its PR, or refreshes the open one. With the app's standing
+// approval, the PR merges once CI passes. Without it, the PR waits for the owner.
 //
 // GitHub counts a required check only from the workflow's newest run on the commit. In the apps,
 // every label starts a run of `ci.yml`, and the run for a label that CI does not care about is
@@ -8,8 +9,9 @@
 import { setTimeout } from 'node:timers/promises';
 
 export const APPROVAL = 'merge on pass';
+const MAINTENANCE = 'maintenance';
 /** In the order in which they are added. */
-const LABELS = ['maintenance', APPROVAL];
+const LABELS = [MAINTENANCE, APPROVAL];
 const FIXES = 3;
 /** Seconds before each look at an app's runs: two minutes and eight requests at most per wait. */
 const LOOKS = [3, 5, 7, 10, 15, 20, 30, 30];
@@ -17,12 +19,46 @@ const LOOKS = [3, 5, 7, 10, 15, 20, 30, 30];
 const SETTLE = 10;
 
 type Run = { id: number; conclusion: string | null };
-export type SyncPr = { repo: string; branch: string; head: string; title: string; body: string };
+type Gh = (...args: string[]) => string;
+export type SyncPr = {
+  repo: string;
+  branch: string;
+  head: string;
+  title: string;
+  body: string;
+  /** Whether it has the standing approval (`mergesSyncs`). */
+  merges: boolean;
+};
+
+/** Takes back what the owner approved on the open PR, which was an older commit. */
+function withdrawApproval(gh: Gh, { repo, branch }: SyncPr) {
+  const fields = 'url,labels,autoMergeRequest';
+  const open = JSON.parse(
+    gh('pr', 'list', '--head', branch, '--state', 'open', '--json', fields, '--repo', repo),
+  ) as { url: string; labels: { name: string }[]; autoMergeRequest: object | null }[];
+  for (const { url, labels, autoMergeRequest } of open) {
+    if (autoMergeRequest) gh('pr', 'merge', url, '--disable-auto', '--repo', repo);
+    if (labels.some(({ name }) => name === APPROVAL))
+      gh('pr', 'edit', url, '--remove-label', APPROVAL, '--repo', repo);
+  }
+}
+
+/** Nothing is pushed if an earlier approval could not be taken back. */
+export async function publishSync(
+  gh: Gh,
+  push: () => void,
+  pr: SyncPr,
+  sleep?: (ms: number) => Promise<unknown>,
+) {
+  if (!pr.merges) withdrawApproval(gh, pr);
+  push();
+  return openSyncPr(gh, pr, sleep);
+}
 
 /** `gh` runs the command and returns what it printed. */
 export async function openSyncPr(
-  gh: (...args: string[]) => string,
-  { repo, branch, head, title, body }: SyncPr,
+  gh: Gh,
+  { repo, branch, head, title, body, merges }: SyncPr,
   sleep: (ms: number) => Promise<unknown> = setTimeout,
 ) {
   const pr = (...args: string[]) => gh('pr', ...args, '--repo', repo);
@@ -34,6 +70,11 @@ export async function openSyncPr(
   if (url) pr('edit', url, ...text);
   else url = pr('create', '--base', 'main', '--head', branch, ...text);
   const missing = LABELS.filter((label) => !open?.labels.some(({ name }) => name === label));
+  if (!merges) {
+    // The owner's `merge on pass` starts the run that counts, so there is none to wait for.
+    if (missing.includes(MAINTENANCE)) pr('edit', url, '--add-label', MAINTENANCE);
+    return url;
+  }
 
   // The newest run comes first.
   let runs: Run[] = [];

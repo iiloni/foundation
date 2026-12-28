@@ -541,7 +541,7 @@ test('without its state file, what is on the board is not filed again', async ()
   assert.deepEqual([fake.tasks.size, task.comments.length, other.comments.length], [2, 16, 0]);
 });
 
-test('the only changes on GitHub are a rerun and a start, in the four apps', () => {
+test('the only changes on GitHub are a rerun and a start, in the apps with full runs', () => {
   const rerun = 'actions/runs/12/rerun-failed-jobs';
   const dispatch = 'actions/workflows/ci.yml/dispatches';
   assert.equal(act('iiloni/throw', rerun).at(-1), `repos/iiloni/throw/${rerun}`);
@@ -549,6 +549,8 @@ test('the only changes on GitHub are a rerun and a start, in the four apps', () 
   for (const [repo, endpoint, fields] of [
     ['iiloni/foundation', rerun, {}],
     ['someone/throw', rerun, {}],
+    ['iiloni/audio', rerun, {}],
+    ['iiloni/audio', dispatch, { ref: 'main' }],
     ['iiloni/throw', 'actions/runs/12/rerun', {}],
     ['iiloni/throw', `${rerun}/../../../releases`, {}],
     ['iiloni/throw', 'actions/workflows/release.yml/dispatches', { ref: 'main' }],
@@ -568,6 +570,7 @@ test('a config that is missing something is an error', () => {
     '{}',
     JSON.stringify({ ...good, apps: {} }),
     JSON.stringify({ ...good, apps: { thrw: config } }),
+    JSON.stringify({ ...good, apps: { audio: config } }),
     JSON.stringify({ ...good, apps: { throw: { ...config, thread: undefined } } }),
     JSON.stringify({ ...good, apps: { throw: { ...config, theard: 'x' } } }),
     JSON.stringify({ ...good, apps: { throw: { ...config, fullJobs: [] } } }),

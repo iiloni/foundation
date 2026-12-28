@@ -3,13 +3,22 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { App } from '../files/scripts/foundation.ts';
 
-export type AppEntry = App & { repo: string };
+export type AppEntry = App & {
+  repo: string;
+  /** Whether the owner gave this app's sync PRs a standing approval. See `mergesSyncs`. */
+  mergeSyncs?: boolean;
+  /** Whether tools/watch-full-runs.ts looks at this app, and may act there. */
+  fullRuns?: boolean;
+};
 
 const foundation = resolve(import.meta.dirname, '..');
 
 export const apps: AppEntry[] = JSON.parse(
   readFileSync(join(foundation, 'apps.json'), 'utf8'),
 ).apps;
+
+/** Only a plain `true` counts, so a field that is missing or mistyped leaves the merge to the owner. */
+export const mergesSyncs = (app: AppEntry) => app.mergeSyncs === true;
 
 // The primary checkouts sit side by side, wherever this file runs from: a foundation worktree
 // lives elsewhere, so the parent is taken from the primary checkout.

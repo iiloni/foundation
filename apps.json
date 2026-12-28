@@ -7,7 +7,9 @@
       "env": "CATCH",
       "javaPackage": "org.iloni.catchnotes",
       "records": "notes",
-      "repo": "iiloni/catch"
+      "repo": "iiloni/catch",
+      "mergeSyncs": true,
+      "fullRuns": true
     },
     {
       "slug": "throw",
@@ -15,7 +17,9 @@
       "env": "THROW",
       "javaPackage": "org.iloni.throwtasks",
       "records": "tasks",
-      "repo": "iiloni/throw"
+      "repo": "iiloni/throw",
+      "mergeSyncs": true,
+      "fullRuns": true
     },
     {
       "slug": "bounce",
@@ -23,7 +27,9 @@
       "env": "BOUNCE",
       "javaPackage": "org.iloni.bounce",
       "records": "trackers",
-      "repo": "iiloni/bounce"
+      "repo": "iiloni/bounce",
+      "mergeSyncs": true,
+      "fullRuns": true
     },
     {
       "slug": "dial",
@@ -31,7 +37,19 @@
       "env": "DIAL",
       "javaPackage": "org.iloni.dial",
       "records": "brews",
-      "repo": "iiloni/dial"
+      "repo": "iiloni/dial",
+      "mergeSyncs": true,
+      "fullRuns": true
+    },
+    {
+      "slug": "audio",
+      "name": "Audio",
+      "env": "AUDIO",
+      "javaPackage": "org.iloni.audio",
+      "records": "profiles",
+      "repo": "iiloni/audio",
+      "mergeSyncs": false,
+      "fullRuns": false
     }
   ]
 }
