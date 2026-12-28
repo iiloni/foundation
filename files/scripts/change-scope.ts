@@ -62,8 +62,11 @@ const maxSpecs = 8;
 
 const matches = (path: string, ...rules: RegExp[]) => rules.some((rule) => rule.test(path));
 
-/** The tracked files with a line that matches this extended regular expression. */
-type Find = (pattern: string) => string[];
+/**
+ * The tracked files with a line that matches this extended regular expression. With `within`, only
+ * those whose path it accepts have to be searched.
+ */
+type Find = (pattern: string, within?: RegExp) => string[];
 
 /**
  * Every file that names this one, directly or through files that `follow` accepts. It goes by
@@ -174,7 +177,8 @@ export function needsAndroid(
       );
       return `(^|[^[:alnum:]_-])(${folder}|[.])/${stem}([^[:alnum:]_-]|$)`;
     });
-    return find(named.join('|')).some((user) => androidSetup.test(user));
+    // Many names in every file would take longer than the job has.
+    return find(named.join('|'), androidSetup).some((user) => androidSetup.test(user));
   } catch (error) {
     console.log(`Could not tell what the Android build uses, so it runs. ${error}`);
     return true;
@@ -251,9 +255,14 @@ const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8' 
 const diffFrom = (parent: string) =>
   git('diff', '--name-status', '--no-renames', '-z', parent, 'HEAD', '--');
 
-function filesWith(pattern: string) {
+function filesWith(pattern: string, within?: RegExp) {
+  const list = (output: string) => output.split('\0').filter(Boolean);
+  const paths = within && list(git('ls-files', '-z')).filter((path) => within.test(path));
+  // Without a path, Git would search them all.
+  if (paths && !paths.length) return [];
   try {
-    return git('grep', '-lzIE', '-e', pattern).split('\0').filter(Boolean);
+    const search = ['grep', '-lzIE', '-e', pattern, '--', ...(paths ?? [])];
+    return list(git('--literal-pathspecs', ...search));
   } catch (error) {
     // Git's answer when no file matches.
     if ((error as { status?: number }).status === 1) return [];

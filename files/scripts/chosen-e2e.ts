@@ -51,6 +51,9 @@ export function readInputs(env: Env, exists: (path: string) => boolean) {
   if (!Object.hasOwn(layouts, layout)) {
     throw new Error(`layout must be ${Object.keys(layouts).join(', ')}, not "${layout}".`);
   }
+  // Recording slows a page enough to hide some races, so it can be left out.
+  const trace = env.TRACE || 'on';
+  if (!['on', 'off'].includes(trace)) throw new Error(`trace must be on or off, not "${trace}".`);
   const name = env.NAME?.trim() ?? '';
   const paths = env.SPECS?.split(/\s+/).filter(Boolean) ?? [];
   if (!paths.length && !name) throw new Error('Give specs, part of a test’s name, or both.');
@@ -60,7 +63,7 @@ export function readInputs(env: Env, exists: (path: string) => boolean) {
     if (!exists(path)) throw new Error(`${path} does not exist on this branch.`);
     return spec;
   });
-  return { specs: [...new Set(specs)], name, layout, repeat, machines };
+  return { specs: [...new Set(specs)], name, layout, repeat, machines, trace: trace === 'on' };
 }
 
 const literal = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
@@ -167,7 +170,13 @@ export function divide(
   return byRepeats[0].runs <= busiest ? byRepeats : byFiles;
 }
 
-export function runArguments(share: Share, name: string, layout: string, workers: string) {
+export function runArguments(
+  share: Share,
+  name: string,
+  layout: string,
+  workers: string,
+  trace: boolean,
+) {
   return [
     ...selection(share.specs, name, layout),
     `--workers=${wholeNumber('workers', workers, 16)}`,
@@ -175,7 +184,8 @@ export function runArguments(share: Share, name: string, layout: string, workers
     // A retry would hide the failure that repeats are for. It is also what records a trace in
     // CI, so here every run records one, kept when the test fails.
     '--retries=0',
-    '--trace=retain-on-failure',
+    // Without an answer here, the app's own configuration would decide.
+    `--trace=${trace ? 'retain-on-failure' : 'off'}`,
     // Fails the run, as the job's own limit would.
     `--global-timeout=${PLAYWRIGHT_MINUTES * 60_000}`,
     '--reporter=list,github,html,json',
@@ -222,12 +232,12 @@ function plan(env: Env) {
 }
 
 function run(env: Env) {
-  const { specs, name, layout } = readInputs(env, existsSync);
+  const { specs, name, layout, trace } = readInputs(env, existsSync);
   const share = plannedSchema.parse(JSON.parse(env.SHARE ?? ''));
   const results = join(process.cwd(), 'playwright-report', 'results.json');
   const { status } = spawnSync(
     './scripts/dev.sh',
-    ['e2e', ...runArguments(share, name, layout, env.WORKERS ?? '')],
+    ['e2e', ...runArguments(share, name, layout, env.WORKERS ?? '', trace)],
     {
       stdio: 'inherit',
       env: { ...process.env, PLAYWRIGHT_JSON_OUTPUT_NAME: results, PLAYWRIGHT_HTML_OPEN: 'never' },

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  globSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -54,6 +55,9 @@ const files: Record<string, string> = {
     testEverySize('b');
     test('the server has it in reach @api', () => {});
     test.skip('not yet in reach', () => {});`,
+  'e2e/fails.spec.ts': `
+    import { test } from '@playwright/test';
+    test('fails', () => { throw new Error('as it should'); });`,
   'e2e/slow.spec.ts': `
     import { test } from '@playwright/test';
     for (const each of [1, 2, 3])
@@ -88,7 +92,7 @@ function project(t: TestContext) {
     assert.equal(status, 0, said);
     return JSON.parse(output.replace('shares=', ''));
   };
-  return { plan, step };
+  return { dir, plan, step };
 }
 
 test('a name that matches tests written in a helper runs all of them', (t) => {
@@ -119,6 +123,30 @@ test('a machine that leaves out planned tests fails', (t) => {
   const { status, said } = step('run', { ...env, SHARE: JSON.stringify(without) });
   assert.equal(status, 1);
   assert.match(said, /7 of the 11 planned runs never ran/);
+});
+
+test('without traces nothing records one, whatever the configuration says', (t) => {
+  const { dir, plan, step } = project(t);
+  const config = join(dir, 'playwright.config.ts');
+  const text = readFileSync(config, 'utf8');
+  writeFileSync(config, text.replace("testDir: './e2e',", "$& use: { trace: 'on' },"));
+  const env = { SPECS: 'e2e/fails.spec.ts', LAYOUT: 'desktop' };
+  const SHARE = JSON.stringify(plan(env)[0]);
+  const traces = (TRACE: string) => {
+    const { status, said } = step('run', { ...env, SHARE, TRACE });
+    assert.equal(status, 1, said);
+    assert.match(said, /as it should/);
+    return globSync('test-results/**/trace*.zip', { cwd: dir }).length;
+  };
+  assert.equal(traces('on'), 1);
+  assert.equal(traces('off'), 0);
+  // A value that means nothing ends it before the stack is asked for anything.
+  for (const name of ['plan', 'run'] as const) {
+    const { status, said } = step(name, { ...env, SHARE, TRACE: 'no' });
+    assert.equal(status, 1);
+    assert.match(said, /trace must be on or off/);
+    assert.doesNotMatch(said, /as it should/);
+  }
 });
 
 test('a run that takes too long fails and still has its report', (t) => {

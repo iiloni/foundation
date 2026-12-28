@@ -40,6 +40,14 @@ test('refuses bad inputs', () => {
   assert.throws(() => read({ SPECS: 'e2e/missing.spec.ts' }), /does not exist/);
 });
 
+test('records traces unless they are turned off', () => {
+  for (const TRACE of [undefined, '', 'on'])
+    assert.equal(read(TRACE === undefined ? {} : { TRACE }).trace, true, TRACE);
+  assert.equal(read({ TRACE: 'off' }).trace, false);
+  for (const TRACE of ['false', 'no', 'OFF', ' off', 'retain-on-failure'])
+    assert.throws(() => read({ TRACE }), /trace must be on or off/, TRACE);
+});
+
 // Playwright compiles the pattern with these flags, so capitals don't matter.
 test('a name is literal, and matches titles rather than file or project names', () => {
   const grep = selection([], 'moves (a|b) + c', 'desktop').at(-1)?.replace('--grep=', '') ?? '';
@@ -157,16 +165,22 @@ test('one large file does not keep its repeats on one machine', () => {
   );
 });
 
-test('runs have no retries, and keep a trace of a failure', () => {
-  const args = runArguments({ number: 1, repeat: 5, specs: ['a.spec.ts'] }, '', 'android', '1');
+test('runs have no retries, and keep a trace of a failure unless told not to', () => {
+  const share = { number: 1, repeat: 5, specs: ['a.spec.ts'] };
+  const args = runArguments(share, '', 'android', '1', true);
   for (const arg of ['--workers=1', '--repeat-each=5', '--retries=0', '--trace=retain-on-failure'])
     assert.ok(args.includes(arg), arg);
-  assert.throws(() => runArguments({ number: 1, repeat: 1, specs: [] }, '', 'both', ''), /workers/);
+  const without = runArguments(share, '', 'android', '1', false);
+  assert.deepEqual(
+    without.filter((arg) => arg.startsWith('--trace')),
+    ['--trace=off'],
+  );
+  assert.throws(() => runArguments(share, '', 'both', '', true), /workers/);
 });
 
 // The job has 60 minutes in every app's e2e.yml, and takes about 2 to get to the tests.
 test('Playwright ends early enough to write its reports before the job does', () => {
-  const args = runArguments({ number: 1, repeat: 1, specs: [] }, '', 'both', '1');
+  const args = runArguments({ number: 1, repeat: 1, specs: [] }, '', 'both', '1', true);
   const limit = args.find((arg) => arg.startsWith('--global-timeout='))?.split('=')[1];
   assert.ok(Number(limit) >= 45 * 60_000 && Number(limit) <= 55 * 60_000, limit);
 });
