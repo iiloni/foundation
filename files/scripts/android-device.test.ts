@@ -29,6 +29,9 @@ const limit = 40_000;
 
 // Logs each call with the device it goes to, and never reaches a real one.
 const fakeAdb = `#!/usr/bin/env bash
+# Bash ignores a SIGINT that comes just as the command it waits for ends normally. The real adb
+# always dies of one, so this has to as well.
+trap 'trap - INT; kill -INT $$' INT
 [[ $1 == help ]] || echo "\${ANDROID_SERIAL:-none} $*" >>"$FAKE_ADB/log"
 if [[ $1 != help && -e "$FAKE_ADB/gone" ]]; then
   [[ $1 != install || ! -e "$FAKE_ADB/returns" ]] || rm "$FAKE_ADB/gone"
@@ -681,10 +684,19 @@ describe('says how much of the app has arrived', { skip: process.platform !== 'l
       assert.equal(by, signal);
       assert.equal(output, sending(20, 10));
       const command = `/proc/${readFileSync(join(adb.dir, 'pid'), 'utf8').trim()}/cmdline`;
-      for (let i = 0; i < 100 && existsSync(command) && readFileSync(command, 'utf8'); i++) {
-        await delay(50);
-      }
-      assert.ok(!existsSync(command) || !readFileSync(command, 'utf8'), 'adb still runs');
+      const adbRuns = () => {
+        try {
+          // Empty once it has exited, until its parent collects it.
+          return readFileSync(command, 'utf8') !== '';
+        } catch (error) {
+          // Gone, perhaps between opening and reading the file.
+          if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? ''))
+            return false;
+          throw error;
+        }
+      };
+      for (let i = 0; i < 100 && adbRuns(); i++) await delay(50);
+      assert.ok(!adbRuns(), 'adb still runs');
       assert.deepEqual(readdirSync(tmp), []);
     });
   }
