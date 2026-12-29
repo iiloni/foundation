@@ -587,6 +587,136 @@ test('a look at a running run that GitHub does not answer neither ends nor passe
   await assert.rejects(waiting, /Timed out/);
 });
 
+/** As `gh` fails, by what it says. */
+const refused = (stderr: string) =>
+  Object.assign(new Error(`Command failed: gh api\n${stderr}`), { stderr });
+/** A release that waits for a run that passed, where the first reads of a kind fail. */
+async function release(
+  { runs = [], jobs: jobErrors = [] }: { runs?: Error[]; jobs?: Error[] },
+  timeoutMs?: number,
+) {
+  const reads = { runs: 0, jobs: 0 };
+  let time = 0;
+  const answer = async (kind: keyof typeof reads, errors: Error[], good: object) => {
+    const error = errors[reads[kind]++];
+    if (error) throw error;
+    return good;
+  };
+  const url = waitForCi(sha, {
+    runs: () => answer('runs', runs, { workflow_runs: [run] }),
+    jobs: () => answer('jobs', jobErrors, { jobs }),
+    start: async () => assert.fail('A failed read must not start CI'),
+    now: () => time,
+    sleep: async (ms) => {
+      time += ms;
+    },
+    timeoutMs,
+  });
+  const [result] = await Promise.allSettled([url]);
+  return { result, reads, time };
+}
+
+test('a release outlasts a read that fails for a moment', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  for (const error of [
+    refused('gh: Server Error (HTTP 502)'),
+    refused('gh: HTTP 503'),
+    refused('gh: API rate limit exceeded for installation. (HTTP 403)'),
+    refused('gh: You have exceeded a secondary rate limit. (HTTP 429)'),
+    refused('error connecting to api.github.com\ncheck your internet connection'),
+    refused('Get "https://api.github.com/repos": dial tcp: lookup api.github.com: i/o timeout'),
+    refused('unexpected EOF'),
+    refused('read tcp 10.1.0.4:51234->192.0.2.1:443: i/o timeout'),
+    refused('http2: client connection lost'),
+    Object.assign(new Error('Command failed: gh api'), { killed: true, stderr: '' }),
+  ]) {
+    for (const kind of ['runs', 'jobs'] as const) {
+      const { result, reads, time } = await release({ [kind]: [error] });
+      assert.equal(time, /rate limit/.test(error.message) ? 60_000 : 10_000, error.message);
+      assert.deepEqual(result, { status: 'fulfilled', value: run.html_url }, String(error));
+      assert.deepEqual(reads, { runs: 1, jobs: 1, [kind]: 2 });
+    }
+  }
+});
+
+test('a read that keeps failing ends a release with its own error, never with a pass', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const errors = Array.from({ length: 50 }, (_, index) => refused(`gh: HTTP 502 (${index})`));
+  for (const kind of ['runs', 'jobs'] as const) {
+    const { result, reads, time } = await release({ [kind]: errors });
+    assert.deepEqual(result, { status: 'rejected', reason: errors[3] });
+    assert.equal(reads[kind], 4);
+    assert.equal(time, 100_000);
+    // With less time than that left, it gives up sooner.
+    const short = await release({ [kind]: errors }, 40_000);
+    assert.deepEqual(short.result, { status: 'rejected', reason: errors[1] });
+    assert.equal(short.time, 10_000);
+  }
+});
+
+test('an error that cannot pass ends a release at once', async () => {
+  for (const error of [
+    refused('gh: Bad credentials (HTTP 401)'),
+    refused('gh: Resource not accessible by integration (HTTP 403)'),
+    refused('gh: Not Found (HTTP 404)'),
+    refused('To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN'),
+    Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' }),
+    new SyntaxError('Unexpected end of JSON input'),
+  ]) {
+    for (const kind of ['runs', 'jobs'] as const) {
+      const { result, reads, time } = await release({ [kind]: [error] });
+      assert.deepEqual(result, { status: 'rejected', reason: error });
+      assert.deepEqual([reads[kind], time], [1, 0], String(error));
+    }
+  }
+});
+
+test('the request that starts CI is sent once, however it or the reads around it fail', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const down = refused('gh: Server Error (HTTP 502)');
+  const manual = { ...run, id: 2, event: 'workflow_dispatch' };
+  for (const fails of [true, false]) {
+    let [time, starts, reads] = [0, 0, 0];
+    const waiting = waitForCi(sha, {
+      runs: async () => {
+        if (reads++ % 2 === 0) throw down;
+        return { workflow_runs: starts ? [manual] : [] };
+      },
+      jobs: async () => ({ jobs }),
+      start: async () => {
+        starts++;
+        if (fails) throw down;
+      },
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      },
+    });
+    if (fails) await assert.rejects(waiting, down);
+    else assert.equal(await waiting, manual.html_url);
+    assert.equal(starts, 1);
+  }
+});
+
+test('a look at a running run is not repeated, since the next one follows anyway', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  let [time, looks] = [0, 0];
+  const waiting = waitForCi(sha, {
+    runs: async () => ({ workflow_runs: [{ ...run, ...going }] }),
+    jobs: async () => {
+      looks++;
+      throw refused('gh: HTTP 502');
+    },
+    now: () => time,
+    sleep: async (ms) => {
+      time += ms;
+    },
+    timeoutMs: 180_000,
+  });
+  await assert.rejects(waiting, /Timed out/);
+  assert.equal(looks, 3);
+});
+
 test('runs elsewhere do not block releases, and missing answers never clear a failure', async () => {
   const manual = { ...red, event: 'workflow_dispatch' };
   assert.deepEqual(await standing([full(10, 'a', manual)]), []);
@@ -744,6 +874,10 @@ test('with a scheduled full run, a release takes no partial PR pass and stops wh
     join(cwd, 'gh'),
     `#!/bin/sh
 echo "$*" >> requests
+if [ -n "$FAILS_ONCE" ] && [ "$(grep -c -- "$FAILS_ONCE" requests)" = 1 ]; then
+  echo 'gh: Server Error (HTTP 502)' >&2
+  exit 1
+fi
 case "$*" in
   *"runs?head_sha="*) cat own.json ;;
   *"runs?event=schedule&"*) cat scheduled.json ;;
@@ -771,10 +905,14 @@ esac
   };
   const scheduled = (...runs: object[]) =>
     file('scheduled.json', [{ total_count: runs.length, workflow_runs: runs }]);
-  const release = () => {
+  // No test waits for the pauses.
+  const quick = `data:text/javascript,${encodeURIComponent(
+    "import timers from 'node:timers/promises'; import { syncBuiltinESMExports } from 'node:module'; timers.setTimeout = async () => {}; syncBuiltinESMExports();",
+  )}`;
+  const release = (env = {}, ...args: string[]) => {
     const { status, stdout, stderr } = spawnSync(
       process.execPath,
-      [new URL('./wait-for-ci.ts', import.meta.url).pathname],
+      ['--import', quick, new URL('./wait-for-ci.ts', import.meta.url).pathname, ...args],
       {
         cwd,
         encoding: 'utf8',
@@ -784,6 +922,7 @@ esac
           GITHUB_REPOSITORY: 'example/acme',
           GITHUB_REF_NAME: 'v1.2.3',
           GITHUB_SHA: tagged,
+          ...env,
         },
       },
     );
@@ -808,6 +947,29 @@ esac
   // So does one that still repeats its failures, by the attempt that GitHub's answer gives.
   scheduled({ ...failure, ...going, head_sha: 'd'.repeat(40) });
   assert.match(release().output, /nothing older can be released/);
+  // Every read outlasts a moment without GitHub, with the same outcome. The start is no read.
+  const failsOnce = (request: string, ...args: string[]) => {
+    writeFileSync(join(cwd, 'requests'), '');
+    const { output } = release({ FAILS_ONCE: request }, ...args);
+    const requests = readFileSync(join(cwd, 'requests'), 'utf8').split('\n');
+    return { output, sent: requests.filter((line) => line.includes(request)).length };
+  };
+  for (const request of ['runs?event=schedule', 'runs/9/jobs', 'compare/']) {
+    const { output, sent } = failsOnce(request);
+    assert.match(output, /Trying again in 10 s[\s\S]*nothing older can be released/, request);
+    assert.equal(sent, 2, request);
+  }
+  scheduled();
+  pull('docs');
+  assert.match(failsOnce('runs?head_sha=').output, /Trying again[\s\S]*Requested full CI/);
+  const started = failsOnce('/dispatches');
+  assert.match(started.output, /HTTP 502/);
+  assert.equal(started.sent, 1);
+  for (const request of ['runs?head_sha=', 'runs/1/jobs']) {
+    const { output, sent } = failsOnce(request, 'check');
+    assert.match(output, /Trying again[\s\S]*needs checks and E2E/, request);
+    assert.equal(sent, 2, request);
+  }
   // GitHub said there are more runs than it listed.
   file('scheduled.json', [{ total_count: 3, workflow_runs: [] }]);
   assert.match(release().output, /GitHub left out some schedule runs/);

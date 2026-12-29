@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import {
   describeTest,
+  errorsOutsideTests,
   type FailedTest,
   failedTests,
   MOST_TESTS,
@@ -96,7 +97,7 @@ test('Playwright gets the exact test, without retries', () => {
 test('a test written in a helper is repeated in the spec that ran it', () => {
   const inHelper = (spec: string, status: string) => {
     const { suites } = report([{ status }]);
-    return { suites: suites.map((suite) => ({ ...suite, title: spec })) };
+    return { suites: suites.map((suite) => ({ ...suite, title: spec })), errors: [] };
   };
   const failed = failedTests([
     inHelper('bar.spec.ts', 'unexpected'),
@@ -135,17 +136,27 @@ function repeat(
   }
   if (answer !== undefined) writeFileSync(join(cwd, 'answer.json'), JSON.stringify(answer));
   const log = 'echo run >> runs\n';
-  const dev = `${log}[ ! -f answer.json ] || cp answer.json "$PLAYWRIGHT_JSON_OUTPUT_FILE"\n`;
+  // What the summary says so far, each time a repeat begins.
+  const seen = '[ ! -f summary ] || cat summary >> seen; echo --- >> seen\n';
+  const dev = `${log}${seen}[ ! -f answer.json ] || cp answer.json "$PLAYWRIGHT_JSON_OUTPUT_FILE"\n`;
   writeFileSync(join(cwd, 'scripts/dev.sh'), `#!/bin/sh\n${dev}`, { mode: 0o755 });
-  writeFileSync(join(cwd, 'scripts/ci-check.sh'), `${log}[ "$(wc -l < runs)" -lt 3 ]\n`);
+  writeFileSync(join(cwd, 'scripts/ci-check.sh'), `${log}${seen}[ "$(wc -l < runs)" -lt 3 ]\n`);
   const script = new URL('./repeat-failures.ts', import.meta.url).pathname;
   const { status, stdout } = spawnSync(process.execPath, [script, 'reports'], {
     cwd,
     encoding: 'utf8',
-    env: { PATH: process.env.PATH, ...env },
+    env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: join(cwd, 'summary'), ...env },
   });
   const runs = spawnSync('sh', ['-c', 'wc -l < runs'], { cwd, encoding: 'utf8' }).stdout.trim();
-  return { status, stdout, runs: Number(runs || 0) };
+  const read = (name: string) =>
+    existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), 'utf8') : '';
+  return {
+    status,
+    stdout,
+    runs: Number(runs || 0),
+    summary: read('summary'),
+    seen: read('seen').split('---\n').slice(0, -1),
+  };
 }
 
 test('a flake passes, and everything unclear counts as failing again', (t) => {
@@ -155,7 +166,7 @@ test('a flake passes, and everything unclear counts as failing again', (t) => {
   assert.match(flake.stdout, /Passed 10 times: \[desktop\] board \(old\)\.spec\.ts:4/);
   // It exits 0 without a report, or with one that lists no test.
   assert.equal(repeat(t, failed).status, 1);
-  assert.equal(repeat(t, failed, { answer: { suites: [] } }).status, 1);
+  assert.equal(repeat(t, failed, { answer: { suites: [], errors: [] } }).status, 1);
   assert.equal(repeat(t, failed, { answer: {} }).status, 1);
   assert.equal(repeat(t, { 'e2e.json': '{"suites":' }).status, 1);
   assert.equal(repeat(t, { 'e2e.json': {} }).status, 1);
@@ -164,7 +175,7 @@ test('a flake passes, and everything unclear counts as failing again', (t) => {
 
 test('the first repeat that fails ends it, and too many failures are not repeated', (t) => {
   const two = report([{ status: 'unexpected' }, { status: 'flaky', line: 20 }]);
-  const again = repeat(t, { 'e2e.json': two }, { answer: { suites: [] } });
+  const again = repeat(t, { 'e2e.json': two }, { answer: { suites: [], errors: [] } });
   assert.deepEqual([again.status, again.runs], [1, 1]);
   const many = Array.from({ length: MOST_TESTS + 1 }, (_, line) => ({
     status: 'unexpected',
@@ -181,8 +192,75 @@ test('a failed command is repeated until it fails', (t) => {
   assert.deepEqual([passes.status, passes.runs], [0, REPEATS]);
 });
 
+// As Playwright 1.66 writes them, where neither test nor suite shows anything of it.
+const outside = [
+  {
+    message: 'Error: thrown on load\nsecond line',
+    stack: 'Error: thrown on load\nsecond line\n    at e2e/a.spec.ts:2:7',
+    location: { file: join(process.cwd(), 'e2e/a.spec.ts'), column: 7, line: 2 },
+    snippet: '> 2 | throw new Error()',
+  },
+  { message: "Error: Cannot find module '/app/e2e/gone' imported from /app/e2e/b.spec.ts" },
+  { message: '\u001b[31mTimed out waiting 1.5s for the test suite to run\u001b[39m' },
+  { value: "'a string'" },
+  {},
+];
+
+test('errors outside of any test are named once, by their first line', () => {
+  const broken = { suites: [], errors: outside };
+  assert.deepEqual(errorsOutsideTests([broken, broken]), [
+    'e2e/a.spec.ts:2: Error: thrown on load',
+    "Error: Cannot find module '/app/e2e/gone' imported from /app/e2e/b.spec.ts",
+    'Timed out waiting 1.5s for the test suite to run',
+    "'a string'",
+    'unknown error',
+  ]);
+  // A failed test stays with its suite, where it can be repeated.
+  assert.deepEqual(errorsOutsideTests([report([{ status: 'unexpected' }])]), []);
+});
+
+test('a spec file that did not load ends it as a failure, and nothing is repeated', (t) => {
+  const answer = report(times(REPEATS));
+  for (const suites of [[], report([{ status: 'unexpected' }]).suites]) {
+    const broken = { 'a.json': { suites, errors: outside.slice(1, 2) } };
+    const { status, runs, stdout, summary } = repeat(t, broken, { answer });
+    assert.deepEqual([status, runs], [1, 0]);
+    assert.match(
+      stdout,
+      /Failed outside of any test: Error: Cannot find module '\/app\/e2e\/gone'/,
+    );
+    assert.doesNotMatch(stdout, /No failed test to repeat/);
+    const left = suites.length ? `- Not repeated: ${describeTest(failure)}\n` : '';
+    assert.equal(summary, `- ${stdout.split('\n')[0]}\n${left}`);
+  }
+  // A report that says nothing about errors is not one of Playwright's.
+  assert.equal(repeat(t, { 'a.json': { suites: [] } }).status, 1);
+});
+
+test('the summary has each result before the next repeat begins', (t) => {
+  const two = report([{ status: 'unexpected' }, { status: 'flaky', line: 20 }]);
+  // The answer only fits the first of them, so the second counts as failing again.
+  const { seen, summary } = repeat(t, { 'e2e.json': two }, { answer: report(times(REPEATS)) });
+  const first = `- Passed 10 times: ${describeTest(failure)}\n`;
+  assert.deepEqual(seen, ['', first]);
+  assert.equal(summary, `${first}- Failed again: ${describeTest({ ...failure, line: 20 })}\n`);
+  // Commands too. This one fails the third time.
+  const env = { CHECK_RESULT: 'failure' };
+  const check = repeat(
+    t,
+    { 'e2e.json': report([{ status: 'unexpected' }]) },
+    { answer: report(times(REPEATS)), env },
+  );
+  assert.equal(check.seen[1], first);
+  assert.match(
+    check.summary,
+    /Passed 10 times.*\n- Failed again: bash scripts\/ci-check\.sh full\n$/,
+  );
+});
+
 test('nothing to repeat is said to be undecided, not passed', (t) => {
   const none = repeat(t, {}, { env: { CHECK_RESULT: 'cancelled' } });
   assert.deepEqual([none.status, none.runs], [0, 0]);
   assert.match(none.stdout, /Rerun the failed jobs/);
+  assert.match(none.summary, /^- No failed test to repeat/);
 });

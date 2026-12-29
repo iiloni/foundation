@@ -317,6 +317,19 @@ test('a deletion, a rename, an unreadable diff and a failed search build Android
   assert.equal(needsAndroid('M\0e2e/a.ts\0', 'pull_request', false, true, broken), true);
 });
 
+test('only the Android build setup is searched, however many files a PR changes', () => {
+  const searched: (RegExp | undefined)[] = [];
+  const find = (_: string, within?: RegExp) => {
+    searched.push(within);
+    return [];
+  };
+  const diff = Array.from({ length: 500 }, (_, index) => `M\0apps/web/src/${index}.ts\0`).join('');
+  assert.equal(needsAndroid(diff, 'pull_request', false, true, find), false);
+  assert.equal(searched.length, 1);
+  for (const path of Object.keys(androidApp))
+    assert.equal(searched[0]?.test(path), path !== 'apps/web/src/main.tsx', path);
+});
+
 test('without a schedule, with `run e2e` and for anything but a PR, Android always builds', () => {
   assert.equal(androidPlanner(androidApp, false)(besideAndroid), true);
   const builds = androidPlanner();
@@ -348,7 +361,9 @@ test('in a real checkout, the PR and its merge agree on the smaller plan', (t) =
     const GITHUB_OUTPUT = join(cwd, '.git/output');
     writeFileSync(GITHUB_OUTPUT, '');
     const env = { PATH: process.env.PATH, GITHUB_EVENT_NAME: event, BEFORE: base, FORCE_FULL };
-    execFileSync(process.execPath, [script], { cwd, env: { ...env, GITHUB_OUTPUT } });
+    const trace = { GIT_TRACE: join(cwd, '.git/trace') };
+    writeFileSync(trace.GIT_TRACE, '');
+    execFileSync(process.execPath, [script], { cwd, env: { ...env, ...trace, GITHUB_OUTPUT } });
     const lines = readFileSync(GITHUB_OUTPUT, 'utf8').trim().split('\n');
     return Object.fromEntries(lines.map((line) => line.split('=')));
   };
@@ -384,6 +399,12 @@ test('in a real checkout, the PR and its merge agree on the smaller plan', (t) =
     git('reset', '-q', '--hard', base);
     write(changed);
     assert.deepEqual(android('pull_request'), [build, build]);
+    // The last search is the one for Android, and leaves out the app's own files.
+    const searches = readFileSync(join(cwd, '.git/trace'), 'utf8').match(/git .*grep .*/g);
+    if (!('pnpm-lock.yaml' in changed)) {
+      assert.match(searches?.at(-1) ?? '', / -- .*apps\/web\/vite\.config\.ts/);
+      assert.doesNotMatch(searches?.at(-1) ?? '', / -- .*main\.tsx/);
+    }
     assert.deepEqual(android('pull_request', 'true'), [undefined, undefined]);
     // Only what the merge expects of the PR goes by the change. What it runs itself does not.
     assert.deepEqual(android('push'), [undefined, build]);

@@ -36,6 +36,50 @@ type ReadJobs = (runId: number) => Promise<unknown>;
 /** GitHub's word for where `head` is from `base`, such as `ahead`. */
 type Compare = (base: string, head: string) => Promise<string>;
 
+/** Pauses before each further try of a read. */
+const RETRY_PAUSES = [10_000, 30_000, 60_000];
+/** The shortest one after a rate limit, as GitHub asks for. */
+const LIMITED_PAUSE = 60_000;
+const rateLimit = /rate limit|HTTP 429/i;
+
+/** Whether a failed `gh` might work a little later: no connection, HTTP 5xx or a rate limit. */
+function canPass(error: unknown) {
+  const { killed, stderr, message } = error as { killed?: boolean; stderr?: string } & Error;
+  // It gave no answer within its time.
+  if (killed) return true;
+  const said = stderr || message || '';
+  const status = Number(said.match(/HTTP (\d{3})/)?.[1] ?? 0);
+  if (status) return status >= 500 || status === 429 || (status === 403 && rateLimit.test(said));
+  // The connection can also break in the middle of an answer, which `gh` words in other ways.
+  return /^(Get "https:|error connecting to )|connection (reset|lost|timed out)|timeout|unexpected EOF|stream error/m.test(
+    said,
+  );
+}
+
+/**
+ * Repeats a read that failed in a way that can pass, a few times and never beyond `until`, then
+ * fails with the last error. Only for reads: a request to start CI may have worked all the same.
+ */
+export async function retryRead<T>(
+  read: () => Promise<T>,
+  until: number,
+  now: () => number = Date.now,
+  sleep: (ms: number) => Promise<unknown> = setTimeout,
+): Promise<T> {
+  for (const usual of RETRY_PAUSES) {
+    try {
+      return await read();
+    } catch (error) {
+      const pause = rateLimit.test(String(error)) ? Math.max(usual, LIMITED_PAUSE) : usual;
+      if (!canPass(error) || now() + pause >= until) throw error;
+      const reason = String(error).replace(/\s+/g, ' ').trim();
+      console.log(`Could not read from GitHub. Trying again in ${pause / 1000} s. ${reason}`);
+      await sleep(pause);
+    }
+  }
+  return read();
+}
+
 function matchingRuns(sha: string, input: unknown) {
   return runsSchema
     .parse(input)
@@ -211,11 +255,12 @@ export async function waitForCi(
   const sleep = options.sleep ?? setTimeout;
   const startedAt = now();
   const deadline = startedAt + (options.timeoutMs ?? 30 * 60_000);
+  const retry = <T>(read: () => Promise<T>) => retryRead(read, deadline, now, sleep);
   let requested = false;
   let nextLook = startedAt;
   while (now() < deadline) {
-    const input = await options.runs();
-    const passed = await passedCi(sha, input, options.jobs);
+    const input = await retry(options.runs);
+    const passed = await passedCi(sha, input, (id) => retry(() => options.jobs(id)));
     if (passed) return passed;
     const runs = matchingRuns(sha, input);
     const active = runs.filter((run) => run.status !== 'completed');
@@ -228,7 +273,8 @@ export async function waitForCi(
       try {
         for (const run of active) hopeless &&= await alreadyFailed(run, options.jobs);
       } catch (error) {
-        // This only tells of a failure sooner. A pass still needs the run to end and be read.
+        // This only tells of a failure sooner. A pass still needs the run to end and be read. The
+        // next look comes within a minute anyway, so this one is not repeated.
         hopeless = false;
         console.log(`Could not read the jobs of a running CI run. Still waiting. ${error}`);
       }
@@ -276,6 +322,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       .parse(process.env.GITHUB_SHA);
     const run = promisify(execFile);
     const scheduled = scheduledFullRuns();
+    // How long reads outside of `waitForCi`, which repeats its own, may be repeated. The job that
+    // runs `check` has 5 minutes for everything.
+    let until = Date.now() + 2 * 60_000;
+    const retry = <T>(request: () => Promise<T>) => retryRead(request, until);
     const read = async (endpoint: string) => {
       const { stdout } = await run(
         'gh',
@@ -300,12 +350,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         ),
       }),
     };
+    const jobs: ReadJobs = (id) => retry(() => options.jobs(id));
     const compare: Compare = async (base, head) => {
       try {
-        const { stdout } = await run(
-          'gh',
-          ['api', `repos/${repository}/compare/${base}...${head}?per_page=1`],
-          { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        const { stdout } = await retry(() =>
+          run('gh', ['api', `repos/${repository}/compare/${base}...${head}?per_page=1`], {
+            timeout: 30_000,
+            maxBuffer: 10 * 1024 * 1024,
+          }),
         );
         return z.object({ status: z.string() }).parse(JSON.parse(stdout)).status;
       } catch (error) {
@@ -317,25 +369,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const failures = async () => {
       if (!scheduled) return [];
       const since = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString().slice(0, 10);
-      const pages = await Promise.all(
-        ['schedule', 'workflow_dispatch'].map(async (event) => {
-          const found = await read(
-            `actions/workflows/ci.yml/runs?event=${event}&created=%3E%3D${since}&per_page=100`,
-          );
-          const runs = found.flatMap((page) => runsSchema.parse(page).workflow_runs);
-          const { total_count } = z.object({ total_count: z.number() }).parse(found[0]);
-          if (runs.length < total_count) throw new Error(`GitHub left out some ${event} runs.`);
-          return runs;
-        }),
-      );
-      return standingFailures({ workflow_runs: pages.flat() }, options.jobs, compare);
+      const all: z.infer<typeof runsSchema>['workflow_runs'] = [];
+      // One after the other, so that neither is still retried once the other has failed.
+      for (const event of ['schedule', 'workflow_dispatch']) {
+        const found = await retry(() =>
+          read(`actions/workflows/ci.yml/runs?event=${event}&created=%3E%3D${since}&per_page=100`),
+        );
+        const runs = found.flatMap((page) => runsSchema.parse(page).workflow_runs);
+        const { total_count } = z.object({ total_count: z.number() }).parse(found[0]);
+        if (runs.length < total_count) throw new Error(`GitHub left out some ${event} runs.`);
+        all.push(...runs);
+      }
+      return standingFailures({ workflow_runs: all }, jobs, compare);
     };
     let url: string | null;
     if (process.argv[2] === 'check') {
       url = await ciToReuse(
         sha,
-        await options.runs(),
-        options.jobs,
+        await retry(options.runs),
+        jobs,
         Number(process.env.GITHUB_RUN_ID ?? 0),
         Number(process.env.GITHUB_RUN_ATTEMPT ?? 1),
         scheduled,
@@ -353,12 +405,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         .int()
         .positive()
         .parse(process.env.CI_WAIT_MINUTES || 30);
+      until = Date.now() + minutes * 60_000;
       const before = await failures();
       await requireFixOf(before, sha, compare);
       console.log(`Waiting for CI on ${sha}.`);
       url = await waitForCi(sha, {
         ...options,
-        timeoutMs: minutes * 60_000,
+        timeoutMs: until - Date.now(),
         verifyPr: async (commit) => {
           if (before.length) {
             console.log('The last full run on main failed, so this commit needs its own full run.');

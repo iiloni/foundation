@@ -2,13 +2,15 @@
 //
 //   node scripts/repeat-failures.ts <directory of reports>
 //
-// Exits 1 when something failed again. Exits 0 when it did not, or when there was nothing to
-// repeat. That is not a pass: the run stays red until the jobs that failed are rerun and pass.
+// Exits 1 when something failed again, or failed outside of any test, such as a spec file that does
+// not load. Exits 0 when nothing did, or when there was nothing to repeat. That is not a pass: the
+// run stays red until the jobs that failed are rerun and pass.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, globSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 
 export const REPEATS = 10;
@@ -36,7 +38,19 @@ const suiteSchema: z.ZodType<Suite> = z.lazy(() =>
     suites: z.array(suiteSchema).optional(),
   }),
 );
-const reportSchema = z.object({ suites: z.array(suiteSchema) });
+const reportSchema = z.object({
+  suites: z.array(suiteSchema),
+  // What went wrong outside of any test, which no suite shows: a spec file that does not load, the
+  // global setup, a worker's teardown, the time limit of the whole run.
+  errors: z.array(
+    z.object({
+      message: z.string().optional(),
+      // Of something thrown that is no Error.
+      value: z.string().optional(),
+      location: z.object({ file: z.string(), line: z.number() }).optional(),
+    }),
+  ),
+});
 
 export type FailedTest = {
   project: string;
@@ -84,6 +98,17 @@ export function failedTests(reports: unknown[]): FailedTest[] {
   return [...failed.values()];
 }
 
+/** The first line of each error outside of any test. Every shard reports the same broken file. */
+export function errorsOutsideTests(reports: unknown[]) {
+  const errors = reports.flatMap((report) => reportSchema.parse(report).errors);
+  const described = errors.map(({ message, value, location }) => {
+    const text = stripVTControlCharacters(message ?? value ?? '').trim();
+    const place = location && `${relative(process.cwd(), location.file)}:${location.line}: `;
+    return `${place ?? ''}${text.split('\n')[0] || 'unknown error'}`;
+  });
+  return [...new Set(described)];
+}
+
 /** Playwright also exits 0 when nothing matched, so only the counted passes are a pass. */
 export function passedEveryTime(test: FailedTest, exitCode: number | null, report: unknown) {
   const runs = testsIn(report).filter((run) => keyOf(run) === keyOf(test));
@@ -118,22 +143,31 @@ export function playwrightArguments({ project, spec, titles }: FailedTest) {
 
 type Run = (command: string[], env?: Record<string, string>) => number | null;
 
+/** Tells `write` each result as soon as it is known. Returns whether anything failed again. */
 export function repeatFailures(
   { reports, commands }: { reports: unknown[]; commands: string[] },
   run: Run,
   repeatTest: (test: FailedTest) => boolean,
+  write: (line: string) => void,
 ) {
   const tests = failedTests(reports);
-  const lines: string[] = [];
   let again = false;
   const report = (what: string, passed: boolean) => {
     if (!passed) again = true;
-    lines.push(`${passed ? `Passed ${REPEATS} times` : 'Failed again'}: ${what}`);
-    console.log(lines.at(-1));
+    write(`${passed ? `Passed ${REPEATS} times` : 'Failed again'}: ${what}`);
   };
+  // No test stands for these, so there is nothing to repeat that could clear them.
+  const errors = errorsOutsideTests(reports);
+  if (errors.length) {
+    for (const error of errors) write(`Failed outside of any test: ${error}`);
+    const many = tests.length > MOST_TESTS;
+    const names = many ? [`${tests.length} failed tests`] : tests.map(describeTest);
+    for (const name of [...names, ...commands]) write(`Not repeated: ${name}`);
+    return true;
+  }
   if (tests.length > MOST_TESTS) {
     report(`${tests.length} tests failed, too many to be flakes`, false);
-    return { again, lines };
+    return again;
   }
   // The first repeat that fails settles the run, so nothing after it is worth the time.
   for (const test of tests) {
@@ -146,11 +180,10 @@ export function repeatFailures(
     for (let i = 0; passed && i < REPEATS; i++) passed = run(['bash', '-c', command]) === 0;
     report(command, passed);
   }
-  if (!lines.length) {
-    lines.push('No failed test to repeat. Rerun the failed jobs to see whether they fail again.');
-    console.log(lines[0]);
+  if (!tests.length && !commands.length) {
+    write('No failed test to repeat. Rerun the failed jobs to see whether they fail again.');
   }
-  return { again, lines };
+  return again;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -171,9 +204,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }),
   );
   if (process.env.CHECK_RESULT === 'failure') commands.add('bash scripts/ci-check.sh full');
+  // The job can run out of time during any repeat, so nothing waits for the end.
+  const write = (line: string) => {
+    console.log(line);
+    const summary = process.env.GITHUB_STEP_SUMMARY;
+    if (summary) appendFileSync(summary, `- ${line}\n`);
+  };
   const scratch = mkdtempSync(join(tmpdir(), 'repeats-'));
   try {
-    const { again, lines } = repeatFailures({ reports, commands: [...commands] }, run, (test) => {
+    const repeatTest = (test: FailedTest) => {
       const file = join(scratch, 'report.json');
       rmSync(file, { force: true });
       const exitCode = run(['./scripts/dev.sh', 'e2e', ...playwrightArguments(test)], {
@@ -185,13 +224,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         console.error(`No usable report: ${error instanceof Error ? error.message : error}`);
         return false;
       }
-    });
-    if (process.env.GITHUB_STEP_SUMMARY) {
-      appendFileSync(
-        process.env.GITHUB_STEP_SUMMARY,
-        `${lines.map((line) => `- ${line}`).join('\n')}\n`,
-      );
-    }
+    };
+    const again = repeatFailures({ reports, commands: [...commands] }, run, repeatTest, write);
     process.exitCode = again ? 1 : 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
