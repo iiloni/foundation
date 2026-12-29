@@ -3,6 +3,10 @@
 Read [README.md](README.md) first: it says how sharing works, how to change a shared file and what
 belongs here.
 
+**If you orchestrate this project** instead of working on one task: at the start and after every
+compaction, when the conversation begins with a summary, read `PLAYBOOK.md`, `throw-mcp.md` and your
+project's file in the `orchestrator` repository beside this checkout before you do anything else.
+
 ## Rules
 
 - `files/` is code for an app called Acme. Never write a real app's name there, and use `acme`,
