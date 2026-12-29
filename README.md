@@ -2,7 +2,7 @@
 
 The files that [Catch](https://github.com/iiloni/catch), [Throw](https://github.com/iiloni/throw),
 [Bounce](https://github.com/iiloni/bounce) and [Dial](https://github.com/iiloni/dial) share, so a fix
-made in one app reaches the others. [Audio](https://github.com/iiloni/audio), a native Android app,
+made in one app reaches the others. [Swell](https://github.com/iiloni/swell), a native Android app,
 can take some of the scripts too.
 
 There is no package to install. Each app commits its own copies at their usual paths, with a
@@ -16,7 +16,7 @@ edited without going through here.
   Android project here, so each app's own build compiles and tests it. Syncing puts in each app's
   name, environment prefix, Java package and word for its records.
 - `files/scripts/foundation.ts` is the tool, and is itself one of the shared files. An app without
-  Node, such as Audio, leaves it out: it checks the hashes in its own way, `tools/rollout.ts` syncs
+  Node, such as Swell, leaves it out: it checks the hashes in its own way, `tools/rollout.ts` syncs
   it with the tool from `main` here, and edits to its shared files are made here. To take its first
   file, copy the tool into the app's `scripts/`, write a `foundation.json` without files, run `sync
   --add <path>` and delete the tool again. Every further file there is the owner's decision too: a

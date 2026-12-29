@@ -87,13 +87,23 @@ case "$1 $2" in
 esac
 `;
 
-// Two connections of adb's server, as `ss` prints them.
+// Two connections of adb's server, as `ss` prints them, and with the file "dead" one that adb closed.
+// Linux drops that one once the app is being sent.
 const fakeSs = `#!/usr/bin/env bash
-[[ "$*" == "-tniH dst $ANDROID_SERIAL" ]] || exit 64
+case "$*" in
+  "-tniH state established dst $ANDROID_SERIAL") all='' ;;
+  "-tniH dst $ANDROID_SERIAL") all=1 ;;
+  *) exit 64 ;;
+esac
 touch "$FAKE_ADB/asked"
 acked=$(cat "$FAKE_ADB/acked" 2>/dev/null || echo 0)
+if [[ $all && -e "$FAKE_ADB/dead" && $acked == 0 ]]; then
+  echo "FIN-WAIT-1 0 9000 192.0.2.1:39999 $ANDROID_SERIAL"
+  echo "	 cubic rto:204 bytes_sent:99999999 bytes_acked:30000000 bytes_received:50"
+fi
 for bytes in 1000 $((acked + 1)); do
-  echo "ESTAB 0 0 192.0.2.1:40000 $ANDROID_SERIAL"
+  # With a state asked for, it leaves out that column.
+  echo "\${all:+ESTAB }0 0 192.0.2.1:40000 $ANDROID_SERIAL"
   echo "	 cubic rto:204 bytes_sent:99999999 bytes_acked:$bytes bytes_received:50"
 done
 `;
@@ -255,18 +265,24 @@ test('never uses an adb that ~/.bashrc puts first', async (t) => {
   assert.deepEqual(home.log(), []);
 });
 
+const EVERY = [PHONE, TABLET, NETWORK, EMULATOR];
+const NAMES = [
+  ['the start of a serial', '192.0.2', '192.0.2.10:5555'],
+  ['a serial in another case', 'tablet1', 'TABLET1'],
+  ['part of a model', 'fold', '192.0.2.10:5555'],
+  ['part of a device name', 'Marb', 'TABLET1'],
+  ['a name typed with a space', 'slab one', 'PHONE1'],
+] as const;
+
 for (const [name, options, serial] of [
   ['a whole serial', { target: 'PHONE1' }, 'PHONE1'],
-  ['the start of a serial', { target: '192.0.2' }, '192.0.2.10:5555'],
-  ['a serial in another case', { target: 'tablet' }, 'TABLET1'],
-  ['part of a model', { target: 'fold' }, '192.0.2.10:5555'],
-  ['part of a device name', { target: 'Marb' }, 'TABLET1'],
+  ['a whole address', { target: '192.0.2.10:5555' }, '192.0.2.10:5555'],
   ['an emulator, once named', { target: 'emulator-5554' }, 'emulator-5554'],
-  ['ANDROID_SERIAL', { serial: 'fold' }, '192.0.2.10:5555'],
+  ['a whole serial in ANDROID_SERIAL', { serial: 'TABLET1' }, 'TABLET1'],
   ['--target before ANDROID_SERIAL', { target: 'PHONE1', serial: 'TABLET1' }, 'PHONE1'],
 ] as const) {
-  test(`takes ${name}`, (t) => {
-    const result = fixture(t, [PHONE, TABLET, NETWORK, EMULATOR]).select(options);
+  test(`without a terminal, takes ${name}`, (t) => {
+    const result = fixture(t, EVERY).select(options);
     assert.equal(result.status, 0, result.stderr);
     assert.match(
       result.stdout,
@@ -275,75 +291,123 @@ for (const [name, options, serial] of [
   });
 }
 
-test('a whole serial wins over longer ones that start with it', (t) => {
-  const result = fixture(t, [PHONE.replace('PHONE1', 'PHONE12'), PHONE]).select({
-    target: 'PHONE1',
+for (const [name, target, serial] of NAMES) {
+  test(`on a terminal, takes ${name}`, async (t) => {
+    for (const options of [{ target }, { extra: { ANDROID_SERIAL: target } }]) {
+      const result = await fixture(t, EVERY).selectOnTerminal(t, '', options);
+      if (!result) return;
+      assert.equal(result.status, 0, result.output);
+      assert.match(result.output, new RegExp(`^Using ${serial} .*\nselected=${serial}\n$`));
+    }
   });
-  assert.match(result.stdout, /^selected=PHONE1$/m);
+
+  test(`without a terminal, refuses ${name}, even of the only device`, (t) => {
+    const only = EVERY.filter((device) => device.startsWith(`${serial} `));
+    for (const devices of [EVERY, only]) {
+      for (const options of [{ target }, { serial: target }]) {
+        const { select, log } = fixture(t, devices);
+        const result = select(options);
+        assert.equal(result.status, 1);
+        assert.equal(result.stdout, '');
+        assert.ok(
+          result.stderr.startsWith(`No connected device has the serial ${target}. `),
+          result.stderr,
+        );
+        assert.match(result.stderr, /^.* pass one whole serial from this list .*:\n/);
+        for (const device of devices)
+          assert.ok(result.stderr.includes(`\n  ${device.split(' ')[0]} (`), result.stderr);
+        assert.deepEqual(log(), [`${'serial' in options ? target : 'none'} devices -l`]);
+      }
+    }
+  });
+}
+
+test('without a terminal, a refused name also lists the devices that are not ready', (t) => {
+  const result = fixture(t, [PHONE, UNAUTHORIZED]).select({ target: 'locked' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /:\n {2}PHONE1 \(Slab_One\)\n {2}LOCKED1: unauthorized, .*\n$/);
 });
 
-test('a target that several devices match lists only those', (t) => {
-  const result = fixture(t, [PHONE, TABLET, NETWORK]).select({ target: 'slab' });
+test('a whole serial wins over longer ones that start with it', async (t) => {
+  const adb = fixture(t, [PHONE.replace('PHONE1', 'PHONE12'), PHONE]);
+  assert.match(adb.select({ target: 'PHONE1' }).stdout, /^selected=PHONE1$/m);
+  const person = await adb.selectOnTerminal(t, '', { target: 'PHONE1' });
+  if (person) assert.match(person.output, /^selected=PHONE1$/m);
+});
+
+test('a target that several devices match lists only those', async (t) => {
+  const adb = fixture(t, [PHONE, TABLET, NETWORK]);
+  const result = await adb.selectOnTerminal(t, '', { target: 'slab' });
+  if (!result) return;
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /^slab matches several devices/);
-  assert.match(result.stderr, /\n {2}PHONE1 \(Slab_One\)\n {2}TABLET1 \(Slab_Two\)\n$/);
+  assert.match(result.output, /^slab matches several devices/);
+  assert.match(result.output, /\n {2}PHONE1 \(Slab_One\)\n {2}TABLET1 \(Slab_Two\)\n$/);
 });
 
 // Not a pattern, nor the middle of a serial, which could be another phone's address.
 for (const target of ['missing', '*', '@', 'Slab.One', '2.10', 'emulator-5558']) {
-  test(`refuses ${target}, which names no device`, (t) => {
-    const { select, log } = fixture(t, [NETWORK, EMULATOR]);
-    const result = select({ target });
+  test(`refuses ${target}, which names no device`, async (t) => {
+    const { selectOnTerminal, log } = fixture(t, [NETWORK, EMULATOR]);
+    const result = await selectOnTerminal(t, '', { target });
+    if (!result) return;
     assert.equal(result.status, 1);
-    assert.ok(result.stderr.startsWith(`No connected device matches ${target}. Connected:\n`));
-    assert.match(result.stderr, / {2}192\.0\.2\.10:5555 \(Fold_Three\)\n {2}emulator-5554 /);
-    assert.equal(result.stdout, '');
+    assert.ok(result.output.startsWith(`No connected device matches ${target}. Connected:\n`));
+    assert.match(result.output, / {2}192\.0\.2\.10:5555 \(Fold_Three\)\n {2}emulator-5554 /);
+    assert.doesNotMatch(result.output, /selected=/);
     assert.equal(log().length, 1);
   });
 }
 
-test('a whole address does not match a longer one', (t) => {
-  const { select } = fixture(t, [NETWORK]);
-  assert.equal(select({ target: '192.0.2.1' }).status, 1);
-  assert.match(select({ target: '192.0.2.10' }).stdout, /^selected=192\.0\.2\.10:5555$/m);
+test('a whole address does not match a longer one', async (t) => {
+  const { selectOnTerminal } = fixture(t, [NETWORK]);
+  const other = await selectOnTerminal(t, '', { target: '192.0.2.1' });
+  if (!other) return;
+  assert.equal(other.status, 1);
+  const same = await selectOnTerminal(t, '', { target: '192.0.2.10' });
+  assert.match(same!.output, /^selected=192\.0\.2\.10:5555$/m);
 });
 
-test('an address with a port does not match a longer port', (t) => {
-  const { select } = fixture(t, [
+test('an address with a port does not match a longer port', async (t) => {
+  const { selectOnTerminal } = fixture(t, [
     NETWORK.replace(':5555', ':55555'),
     NETWORK.replace('192.0.2.10', 'fold.example'),
   ]);
   for (const target of ['192.0.2.10:555', '192.0.2.10:5555', 'fold.example:555']) {
-    const result = select({ target });
-    assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, /^No connected device matches /);
+    const result = await selectOnTerminal(t, '', { target });
+    if (!result) return;
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /^No connected device matches /);
   }
-  assert.match(select({ target: '192.0.2.10:55555' }).stdout, /^selected=192\.0\.2\.10:55555$/m);
-  assert.match(select({ target: 'Fold.example:5555' }).stdout, /^selected=fold\.example:5555$/m);
+  const address = await selectOnTerminal(t, '', { target: '192.0.2.10:55555' });
+  assert.match(address!.output, /^selected=192\.0\.2\.10:55555$/m);
+  const host = await selectOnTerminal(t, '', { target: 'Fold.example:5555' });
+  assert.match(host!.output, /^selected=fold\.example:5555$/m);
 });
 
-test('a target that an unauthorized device matches too is ambiguous, unlike an offline one', (t) => {
+test('a target that an unauthorized device matches too is ambiguous, unlike an offline one', async (t) => {
   const locked = fixture(t, [PHONE, 'PHONE2 unauthorized transport_id:7']);
-  const result = locked.select({ target: 'phone' });
+  const result = await locked.selectOnTerminal(t, '', { target: 'phone' });
+  if (!result) return;
   assert.equal(result.status, 1);
   assert.match(
-    result.stderr,
+    result.output,
     /^phone matches several devices.*\n {2}PHONE1 .*\n {2}PHONE2: unauth/,
   );
   assert.match(locked.select({ target: 'PHONE1' }).stdout, /^selected=PHONE1$/m);
 
   const stale = fixture(t, [PHONE, 'PHONE2 offline transport_id:7']);
-  assert.match(stale.select({ target: 'phone' }).stdout, /^selected=PHONE1$/m);
+  const ready = await stale.selectOnTerminal(t, '', { target: 'phone' });
+  assert.match(ready!.output, /^selected=PHONE1$/m);
 });
 
-test('takes a serial with a space in it, and a name typed with one', (t) => {
+test('takes a serial with a space in it', async (t) => {
   const serial = 'adb-ONE (2)._adb-tls-connect._tcp';
   const { select } = fixture(t, [PHONE.replace('PHONE1', serial), TABLET]);
-  for (const target of [serial, 'slab one']) {
-    assert.ok(select({ target }).stdout.endsWith(`selected=${serial}\n`));
-  }
-  const offline = fixture(t, [`${serial} offline transport_id:7`]).select({ target: 'adb-ONE' });
-  assert.ok(offline.stderr.includes(`  ${serial}: offline`));
+  assert.ok(select({ target: serial }).stdout.endsWith(`selected=${serial}\n`));
+  const offline = fixture(t, [`${serial} offline transport_id:7`]);
+  assert.ok(offline.select({ target: serial }).stderr.includes(`  ${serial}: offline`));
+  const named = await offline.selectOnTerminal(t, '', { target: 'adb-ONE' });
+  if (named) assert.ok(named.output.includes(`  ${serial}: offline`));
 });
 
 test('no device is an error that says how to connect one', (t) => {
@@ -364,7 +428,10 @@ for (const [name, devices] of [
     const result = select();
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.match(result.stderr, /^Name the device to install on with --target or ANDROID_SERIAL\./);
+    assert.match(
+      result.stderr,
+      /^Pass the whole serial of the device to install on with --target or ANDROID_SERIAL\./,
+    );
     for (const device of devices) assert.ok(result.stderr.includes(`  ${device.split(' ')[0]} (`));
     assert.deepEqual(log(), [listing]);
   });
@@ -391,14 +458,22 @@ for (const variable of AGENT_VARIABLES) {
       assert.equal(result.status, 1, result.output);
       assert.match(
         result.output,
-        /^Name the device to install on .* for an agent or without a ter/,
+        /^Pass the whole serial of the device .* for an agent or without a ter/,
       );
       for (const device of devices)
         assert.ok(result.output.includes(`  ${device.split(' ')[0]} (`));
       assert.deepEqual(adb.log(), [listing]);
     }
-    const named = await fixture(t).selectOnTerminal(t, '', { extra, target: 'slab' });
-    assert.deepEqual(named, { status: 0, output: 'Using PHONE1 (Slab_One).\nselected=PHONE1\n' });
+    for (const target of ['slab', 'PHONE']) {
+      const named = await fixture(t).selectOnTerminal(t, '', { extra, target });
+      assert.equal(named!.status, 1, named!.output);
+      assert.match(
+        named!.output,
+        /^No connected device has the serial .*\n {2}PHONE1 \(Slab_One\)\n$/,
+      );
+    }
+    const whole = await fixture(t).selectOnTerminal(t, '', { extra, target: 'PHONE1' });
+    assert.deepEqual(whole, { status: 0, output: 'Using PHONE1 (Slab_One).\nselected=PHONE1\n' });
   });
 }
 
@@ -461,13 +536,15 @@ test('a device that is not ready is never used, and says why', async (t) => {
   );
 
   const mixed = fixture(t, [UNAUTHORIZED, PHONE, OFFLINE]);
-  const named = mixed.select({ target: 'locked' });
-  assert.equal(named.status, 1);
-  assert.equal(named.stderr, `locked is not ready:\n${locked}`);
+  const whole = mixed.select({ target: 'LOCKED1' });
+  assert.equal(whole.status, 1);
+  assert.equal(whole.stderr, `LOCKED1 is not ready:\n${locked}`);
   assert.ok(mixed.select().stderr.endsWith(`  PHONE1 (Slab_One)\n${locked}${gone}`));
 
   const picked = await mixed.selectOnTerminal(t);
   if (!picked) return;
+  const named = await mixed.selectOnTerminal(t, '', { target: 'locked' });
+  assert.deepEqual(named, { status: 1, output: `locked is not ready:\n${locked}` });
   assert.equal(
     picked.output,
     `Not ready:\n${locked}${gone}Using PHONE1 (Slab_One).\nselected=PHONE1\n`,
@@ -476,7 +553,9 @@ test('a device that is not ready is never used, and says why', async (t) => {
 
 const FAST = 'install -r -t --fastdeploy';
 const FULL = 'install -r -t';
-const REFUSED = 'adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: why]\n';
+const refusal = (code: string) => `adb: failed to install: Failure [${code}: why]\n`;
+const REFUSED = refusal('INSTALL_FAILED_UPDATE_INCOMPATIBLE');
+const DAMAGED = refusal('INSTALL_PARSE_FAILED_NOT_APK');
 /** Installs a new version over an old one. `calls` leaves out the questions about what is there. */
 const install = (
   t: TestContext,
@@ -522,7 +601,8 @@ test('says so when adb ignored fast deploy', (t) => {
 
 for (const [name, files] of [
   ['fails', { fast: 'Fast deploy is not supported\n' }],
-  ['arrives damaged', { fast: 'Failure [INSTALL_PARSE_FAILED_NOT_APK: why]\n' }],
+  ['arrives damaged', { fast: DAMAGED }],
+  ['fails for a reason the script does not know', { fast: refusal('INSTALL_FAILED_NEW') }],
   ['claims success but leaves the old version', { silent: '' }],
   ['cannot be checked', { 'no-cksum': '' }],
 ] as const) {
@@ -537,7 +617,7 @@ for (const [name, files] of [
 
 for (const [name, files] of [
   ['with a silent fast deploy', { silent: '', full: REFUSED }],
-  ['with an error from both', { fast: REFUSED, full: REFUSED }],
+  ['with an error from both', { fast: DAMAGED, full: REFUSED }],
 ] as const) {
   test(`fails when Android refuses the app, ${name}, and never uninstalls`, (t) => {
     const result = install(t, files);
@@ -548,6 +628,33 @@ for (const [name, files] of [
     assert.deepEqual(result.calls, [FAST, FULL]);
   });
 }
+
+for (const code of [
+  'INSTALL_FAILED_UPDATE_INCOMPATIBLE',
+  'INSTALL_FAILED_VERSION_DOWNGRADE',
+  'INSTALL_FAILED_OLDER_SDK',
+]) {
+  test(`sends nothing again after ${code}`, (t) => {
+    for (const [old, said] of [
+      ['old version', /^The new version was NOT installed\. The old version is still .*\n$/],
+      [null, /^The app was NOT installed\.\n$/],
+    ] as const) {
+      const result = install(t, { fast: refusal(code) }, old);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, `${refusal(code)}`);
+      assert.match(result.stderr, said);
+      assert.deepEqual(result.calls, [FAST]);
+    }
+  });
+}
+
+test('a refusal counts even when adb claims success', (t) => {
+  const result = install(t, { silent: '', note: REFUSED });
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout, /launched/);
+  assert.match(result.stderr, /^The new version was NOT installed\./);
+  assert.deepEqual(result.calls, [FAST]);
+});
 
 test('mentions no old version when there was none', (t) => {
   const result = install(t, { fast: 'error: closed\n', full: 'error: closed\n' }, null);
@@ -629,6 +736,12 @@ describe('says how much of the app has arrived', { skip: process.platform !== 'l
     assert.equal(result.stderr, '');
   });
 
+  test('without counting a dead connection to the same device', (t) => {
+    const { adb, body, extra } = installing(t, [2_000_001, 10_000_001], { dead: '' });
+    const result = adb.run(body, { serial: ADDRESS, extra });
+    assert.equal(result.stdout, `${sending(20, 10, 50)}Success\nlaunched\n`);
+  });
+
   test('not when hardly anything has to be sent', (t) => {
     const equal = '19900000 bytes are equal out of 19950000 (99.75%)\n';
     const { adb, body, extra } = installing(t, [90_000], { 'equal-fast': equal });
@@ -639,14 +752,14 @@ describe('says how much of the app has arrived', { skip: process.platform !== 'l
   test('in both installs, and keeps the errors and exit status of one that fails', (t) => {
     // What the first install sent does not count in the second.
     const { adb, tmp, body, extra } = installing(t, [10_000_001, 14_000_001], {
-      fast: REFUSED,
+      fast: DAMAGED,
       full: REFUSED,
       'sends-full': '18100001',
       'installed.apk': 'old version',
     });
     const result = adb.run(body, { serial: ADDRESS, extra });
     assert.equal(result.status, 1);
-    assert.equal(result.stdout, `${sending(20, 50, 70)}${REFUSED}${sending(20, 20)}`);
+    assert.equal(result.stdout, `${sending(20, 50, 70)}${DAMAGED}${sending(20, 20)}`);
     assert.match(
       result.stderr,
       /^Could not confirm .*\nadb: failed to install: .*\nThe new version was NOT installed\./,

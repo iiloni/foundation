@@ -38,12 +38,12 @@
       "fullRuns": true
     },
     {
-      "slug": "audio",
-      "name": "Audio",
-      "env": "AUDIO",
-      "javaPackage": "org.iloni.audio",
+      "slug": "swell",
+      "name": "Swell",
+      "env": "SWELL",
+      "javaPackage": "org.iloni.swell",
       "records": "profiles",
-      "repo": "iiloni/audio",
+      "repo": "iiloni/swell",
       "fullRuns": false
     }
   ]
