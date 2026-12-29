@@ -5,9 +5,9 @@
 # the second half.
 #
 # Agents run this too, on a host where someone's own phone is often connected. So a device is
-# only ever picked for a person at a terminal: anyone else names one, and so does an agent that
-# has a terminal. And an emulator is never picked for anybody, because it usually belongs to an
-# agent that is using it.
+# only ever picked for a person at a terminal: anyone else passes its whole serial, and so does an
+# agent that has a terminal. And an emulator is never picked for anybody, because it usually belongs
+# to an agent that is using it.
 
 # "<serial> (<model>)" for each serial, one per line, with what is wrong with those that are
 # not ready. Reads android_select_device's models and states.
@@ -55,12 +55,19 @@ android_pick_device() {
     done
 }
 
+# Whether an agent runs this, or anyone without a terminal, so that nobody can be asked.
+android_is_unattended() {
+    [[ ! -t 0 || ! -t 2 || -n ${AI_AGENT:-}${CLAUDECODE:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_AGENT:-} ]]
+}
+
 # Exports ANDROID_SERIAL, which adb reads, as the device that $1 (--target) or else
-# ANDROID_SERIAL names: a serial, or else the only device with a serial that starts with it or
-# a model or device name that contains it. With neither set, a person at a terminal gets the
-# only physical device or is asked, and anyone else, or an agent, gets the list and an error.
+# ANDROID_SERIAL names: a serial, or else, for a person at a terminal, the only device with a
+# serial that starts with it or a model or device name that contains it. With neither set, that
+# person gets the only physical device or is asked. Anyone else, or an agent, gets the list and an
+# error: the name of an emulator can also be that of someone's phone.
 android_select_device() {
     local target=${1:-${ANDROID_SERIAL:-}} wanted wanted_name listing serial state model name product
+    local is_whole=false
     local -a physical=() emulators=() waiting=() matches=() waiting_matches=()
     local -A models=() states=()
     if ! command -v adb >/dev/null; then
@@ -116,9 +123,14 @@ android_select_device() {
         # A whole serial names one device, even when others start with it.
         for serial in "${!states[@]}"; do
             [[ $serial == "$target" ]] || continue
-            matches=() waiting_matches=()
+            is_whole=true matches=() waiting_matches=()
             if [[ ${states[$serial]} == device ]]; then matches=("$serial"); else waiting_matches=("$serial"); fi
         done
+        if ! $is_whole && android_is_unattended; then
+            echo "No connected device has the serial $target. An agent, or anyone without a terminal, has to pass one whole serial from this list with --target or ANDROID_SERIAL:" >&2
+            android_describe "${ready[@]}" "${waiting[@]}" >&2
+            return 1
+        fi
         # One that waits for its owner's permission may be the one that was meant. One that is
         # offline may be an old connection to the same device.
         if ((${#matches[@]} > 0)); then
@@ -144,8 +156,8 @@ android_select_device() {
         echo "No Android device is ready:" >&2
         android_describe "${waiting[@]}" >&2
         return 1
-    elif [[ ! -t 0 || ! -t 2 || -n ${AI_AGENT:-}${CLAUDECODE:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_AGENT:-} ]]; then
-        echo "Name the device to install on with --target or ANDROID_SERIAL. None is picked for an agent or without a terminal:" >&2
+    elif android_is_unattended; then
+        echo "Pass the whole serial of the device to install on with --target or ANDROID_SERIAL. None is picked for an agent or without a terminal:" >&2
         android_describe "${ready[@]}" "${waiting[@]}" >&2
         return 1
     else
@@ -258,9 +270,10 @@ adb_install() {
     return "$status"
 }
 
-# What the device has confirmed on its connections with adb's server so far, in bytes.
+# What the device has confirmed on its connections with adb's server so far, in bytes. Linux keeps
+# a dead one that adb has closed for some minutes, and its bytes would be missing once it is gone.
 arrived() {
-    ss -tniH dst "$ANDROID_SERIAL" | grep -o 'bytes_acked:[0-9]*' |
+    ss -tniH state established dst "$ANDROID_SERIAL" | grep -o 'bytes_acked:[0-9]*' |
         awk -F: '{ sum += $2 } END { print sum + 0 }'
 }
 
@@ -304,11 +317,17 @@ android_install() {
             echo "This version of adb sent the whole app. Update platform-tools to send only what changed."
         return 0
     fi
-    # Whether Android refused the app or the changes arrived damaged, this settles it.
-    echo "Could not confirm the install that sends only the changes; sending the whole app." >&2
-    status=0
-    adb_install -r -t "$apk" 3>&1 || status=$?
-    ((status != 0)) || return 0
+    # Android refuses the same app for these again, however it is sent: it has another signature, is
+    # older than the one there, or needs a newer Android. Damaged changes cause none of them.
+    if [[ $output =~ INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE|OLDER_SDK) ]]; then
+        ((status != 0)) || status=1
+    else
+        # Whether Android refused the app or the changes arrived damaged, this settles it.
+        echo "Could not confirm the install that sends only the changes; sending the whole app." >&2
+        status=0
+        adb_install -r -t "$apk" 3>&1 || status=$?
+        ((status != 0)) || return 0
+    fi
     # The first install may have worked, if only the connection dropped before it was confirmed.
     android_has_apk "$apk" || found=$?
     case "$found" in
@@ -521,6 +540,7 @@ create_emulator() {
 keep_emulator() {
     local port=$1 starter=$2 parent signer
     local job pid='' group='' now since seen used most=0 why='' log='' asked=0 sent process
+    local -a left
     # The next command knows this process by the turn's note. If `start` is killed before it wrote
     # that, nobody could find this one, so it gives up the turn before there is an emulator.
     while :; do
@@ -580,7 +600,8 @@ keep_emulator() {
     done
     # What it started can outlive it. An adb server is everyone's, so that stays.
     for sent in TERM KILL; do
-        for process in $(cat "${group:-/nonexistent}/cgroup.procs" 2>/dev/null); do
+        mapfile -t left 2>/dev/null <"${group:-/nonexistent}/cgroup.procs" || left=()
+        for process in "${left[@]}"; do
             [[ $(cat "/proc/$process/comm" 2>/dev/null) == adb ]] || kill -s "$sent" "$process" 2>/dev/null || true
         done
         [[ -z $group || ! -e $group ]] || sleep 1

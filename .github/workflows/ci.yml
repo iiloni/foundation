@@ -28,6 +28,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      # An app checks its copy too, and could not fix it there.
+      - run: shellcheck --exclude=SC1091,SC2034,SC2154 files/scripts/android-device.sh
       # The runner image already has the libraries Chromium links against.
       - run: pnpm exec playwright install --only-shell chromium
       - run: pnpm test:e2e
