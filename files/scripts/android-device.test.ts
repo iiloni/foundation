@@ -72,6 +72,7 @@ case "$1 $2" in
   "install -r")
     [[ $* == *fastdeploy* ]] && kind=fast || kind=full
     [[ ! -e "$FAKE_ADB/sends" ]] || send
+    [[ ! -e "$FAKE_ADB/interrupted-$kind" ]] || kill -INT $$
     [[ ! -e "$FAKE_ADB/$kind" ]] || { cat "$FAKE_ADB/$kind" >&2; exit 1; }
     cat "$FAKE_ADB/note" 2>/dev/null
     # Fast deploy can say nothing and succeed when Android refused the app.
@@ -828,6 +829,35 @@ for (const [name, serial, before] of [
     assert.ok(serial === ADDRESS || !existsSync(join(adb.dir, 'asked')));
     assert.deepEqual(readdirSync(tmp), []);
   });
+}
+
+// Ctrl+C can reach adb a moment before the script, and bash then drops the script's own.
+for (const [name, serial] of [
+  ['on the network', ADDRESS],
+  ['over USB', 'PHONE1'],
+] as const) {
+  for (const [kind, files, installs] of [
+    ['first', { 'interrupted-fast': '' }, 1],
+    ['second', { fast: DAMAGED, 'interrupted-full': '' }, 2],
+  ] as const) {
+    test(`stops when SIGINT ended only adb, in the ${kind} install ${name}`, async (t) => {
+      const { adb, tmp, body, extra } = installing(t, [], files);
+      const child = adb.start(body, { serial, extra });
+      let output = '';
+      child.stdout.on('data', (chunk) => {
+        output += chunk;
+      });
+      const [, by] = await inTime(once(child, 'close'), () => {
+        process.kill(-child.pid!, 'SIGKILL');
+        return output;
+      });
+      assert.equal(by, 'SIGINT');
+      assert.equal(output, kind === 'first' ? '' : DAMAGED);
+      // Nor does it ask the device anything afterwards.
+      assert.equal(adb.log().length, installs);
+      assert.deepEqual(readdirSync(tmp), []);
+    });
+  }
 }
 
 /** What `cap run` is told to use when it lists `ids`. The emulators are called pixel_api36. */

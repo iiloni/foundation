@@ -300,6 +300,14 @@ show_sent() {
     done
 }
 
+# Whether SIGINT ended the adb that left the status $1. If so, it ends this script too. Ctrl+C goes
+# to both, but bash drops its own if that arrives a moment after adb has ended, and then the script
+# would go on as if the install had failed.
+interrupted() {
+    (($1 == 128 + 2)) || return
+    kill -INT "$$"
+}
+
 # Installs an APK over the app that is there, keeping its data. `cap run` sends the whole APK
 # each time, and uninstalls an app it cannot replace, along with its unsynced changes.
 android_install() {
@@ -309,6 +317,7 @@ android_install() {
     help=$(adb help 2>&1) || true
     [[ $help != *--deprecated-fastdeploy* ]] || fast=--deprecated-fastdeploy
     { output=$(adb_install -r -t "$fast" "$apk" 2>&1) || status=$?; } 3>&1
+    ! interrupted "$status" || return "$status"
     printf '%s\n' "$output"
     # platform-tools 37.0.3 can succeed without a word although Android refused the app.
     if ((status == 0)) && android_has_apk "$apk"; then
@@ -326,6 +335,7 @@ android_install() {
         echo "Could not confirm the install that sends only the changes; sending the whole app." >&2
         status=0
         adb_install -r -t "$apk" 3>&1 || status=$?
+        ! interrupted "$status" || return "$status"
         ((status != 0)) || return 0
     fi
     # The first install may have worked, if only the connection dropped before it was confirmed.
